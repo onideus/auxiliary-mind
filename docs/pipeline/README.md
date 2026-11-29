@@ -35,7 +35,7 @@ flowchart TD
     M --> A
 ```
 
-Every arrow is either a Auxiliary Mind MCP tool call or an external action (executor, PR host, CI). The interceptor never mutates the target repo directly; it drives an agentic coding CLI, which drives the repo. The interceptor never merges without the gate passing, and the gate is the same for every artifact regardless of who planned it.
+Every arrow is either an Auxiliary Mind MCP tool call or an external action (executor, PR host, CI). The interceptor never mutates the target repo directly; it drives an agentic coding CLI, which drives the repo. The interceptor never merges without the gate passing, and the gate is the same for every artifact regardless of who planned it.
 
 ## Contents
 

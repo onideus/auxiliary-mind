@@ -42,8 +42,10 @@ Set in `.env`:
 ```
 POSTGRES_DB=context_library
 POSTGRES_USER=cl
-SERVER_NAME=context-library
 ```
+`SERVER_NAME=context-library` is optional — set it too if wanted, e.g. to
+keep an existing MCP client config pointed at the old server name without
+having to update it.
 
 Nothing else changes.
 
@@ -65,8 +67,13 @@ Do these steps **before** switching to the new compose files.
 
 1. Stop the app container and anything else connected to the database — the
    rename fails while another session is connected.
-2. In `psql`, as the existing superuser, connected to the `postgres`
-   database, create a temporary superuser role with a login password:
+2. Open `psql` inside the Postgres container as the existing superuser,
+   connected to the `postgres` database:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec postgres psql -U cl -d postgres
+   ```
+   Then create a temporary superuser role with a login password — choose a
+   real temporary password of your own; don't use `change-me` verbatim:
    ```sql
    CREATE ROLE temp_admin WITH LOGIN SUPERUSER PASSWORD 'change-me';
    ```
@@ -75,9 +82,9 @@ Do these steps **before** switching to the new compose files.
    ALTER DATABASE context_library RENAME TO auxiliary_mind;
    ALTER ROLE cl RENAME TO auxmind;
    ```
-   The temporary role is needed because PostgreSQL will not let a role
-   rename itself, and will not let a session rename the database it is
-   currently connected to.
+   The temporary role is needed because PostgreSQL will not let the current
+   session's role rename itself, and will not let a session rename the
+   database it is currently connected to.
 4. Reconnect as `auxmind` with the original password and drop the temporary
    role (`DROP ROLE temp_admin;`). A SCRAM-SHA-256 password survives the
    role rename; an MD5-stored password is cleared by it and must be set
