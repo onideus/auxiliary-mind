@@ -79,6 +79,6 @@ The review loop is a **defect filter**, not a correctness proof. State this plai
 
 **The operator internalization gap.** This is the failure mode specific to autonomous pipelines: **the pipeline can build faster than the operator forms memories of what it built.** The review gate can be pristine and the PRs can all merge cleanly, and the operator can still end up unable to reason about their own system because they didn't sit with each change long enough to internalize it.
 
-The mitigation is not "review more carefully." The mitigation is **digest notes**: for every completed artifact, write a note back to Context Library that summarizes what changed, why, and any operational implications (deployment steps, config changes, monitoring). Digest notes are for the operator's future self — the durable record that makes it possible to reason about the system in a week without paging in every merged PR.
+The mitigation is not "review more carefully." The mitigation is **digest notes**: for every completed artifact, write a note back to Auxiliary Mind that summarizes what changed, why, and any operational implications (deployment steps, config changes, monitoring). Digest notes are for the operator's future self — the durable record that makes it possible to reason about the system in a week without paging in every merged PR.
 
 See the completion step in [build-your-own-interceptor.md](build-your-own-interceptor.md) for how digest notes fit into the loop.

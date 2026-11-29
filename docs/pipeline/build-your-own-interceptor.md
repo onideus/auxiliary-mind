@@ -1,12 +1,12 @@
 # Build Your Own Interceptor
 
-This page is the replication spec. Someone with a Tier 2+ Context Library deployment and an agentic coding CLI should be able to build a working interceptor from this document. It is pattern-level, not code — the reference implementation is private. What is shipped here are the contracts.
+This page is the replication spec. Someone with a Tier 2+ Auxiliary Mind deployment and an agentic coding CLI should be able to build a working interceptor from this document. It is pattern-level, not code — the reference implementation is private. What is shipped here are the contracts.
 
 If the pattern here works for you and the guardrails feel load-bearing, that is intentional. Shipping this loop **without** the gates is a decision you own — the pattern assumes them.
 
 ## 1. Prerequisites
 
-- **Context Library at Tier 2 or higher.** The interceptor's whole state machine lives in the `artifacts` table, which requires Postgres. Tier 3 (embeddings) is not required for the interceptor itself, but you'll want it for the planning-side search that produces good artifacts.
+- **Auxiliary Mind at Tier 2 or higher.** The interceptor's whole state machine lives in the `artifacts` table, which requires Postgres. Tier 3 (embeddings) is not required for the interceptor itself, but you'll want it for the planning-side search that produces good artifacts.
 - **An agentic coding CLI.** Anything that can run non-interactively against a working directory and take a prompt as input works. The interceptor drives the CLI; the CLI drives the repo.
 - **A git host with API access.** For opening PRs, posting review comments, checking CI status, and merging. GitHub, GitLab, and Gitea all fit.
 - **CI on target repos.** The merge gate assumes CI is a first-class signal. If a repo has no CI, either add some or take that repo off the auto-merge allowlist.
@@ -60,7 +60,7 @@ Steps the interceptor performs (not the agent):
 1. **Resolve the target repo.** The interceptor reads `metadata.target_repo` (required), optional `metadata.target_org` (defaults per your interceptor config when absent), `metadata.base_branch` (defaults to `main` or your convention — this is an interceptor-side convention, not a server contract), and `metadata.working_branch` (defaults to a derived name if absent). If `metadata.target_repo` is missing on a `ready` cc-prompt, demote it back to `draft` with a note in metadata explaining why — do not silently guess a target. `metadata.branch_target` is a deprecated legacy alias for `target_repo`; interceptors may fall back to it during the deprecation window, but new artifacts should not use it.
 2. **Clone or worktree.** Fresh working directory per run. Never reuse.
 3. **Create the working branch** from the base branch.
-4. **Verify `content_hash`.** Recompute SHA-256 over the artifact's `content` and compare to `metadata.content_hash`. Context Library computes and locks this hash server-side on promotion to a locked status — the interceptor's job is only to verify. If they differ, abort and flag the artifact; it was mutated between poll and execution.
+4. **Verify `content_hash`.** Recompute SHA-256 over the artifact's `content` and compare to `metadata.content_hash`. Auxiliary Mind computes and locks this hash server-side on promotion to a locked status — the interceptor's job is only to verify. If they differ, abort and flag the artifact; it was mutated between poll and execution.
 5. **Hand the artifact content to the agent** as its prompt.
 6. **Wait for the agent to exit.** If it produces no changes, treat that as an execution failure — see failure handling below.
 7. **Commit the changes** as the pipeline identity, push the branch to the remote.
@@ -263,6 +263,6 @@ async function complete(
 }
 ```
 
-The specifics — how you shell out to your coding CLI, how you talk to your git host, how you wire adversarial review — are yours to fill in. The contract with Context Library is exactly the tool calls above: `list_artifacts`, `get_artifact`, `update_artifact`, `create_note`.
+The specifics — how you shell out to your coding CLI, how you talk to your git host, how you wire adversarial review — are yours to fill in. The contract with Auxiliary Mind is exactly the tool calls above: `list_artifacts`, `get_artifact`, `update_artifact`, `create_note`.
 
 See [examples/example-cc-prompt.md](examples/example-cc-prompt.md) for the artifact shape this loop consumes, and [examples/lifecycle-walkthrough.md](examples/lifecycle-walkthrough.md) for an end-to-end trace of one artifact through the whole loop.

@@ -214,4 +214,4 @@ This walkthrough uses exactly these MCP tool calls:
 - `create_note` (digest per completed artifact)
 - `get_latest_handoff` (next session start)
 
-Everything else is either external (git host, CI, reviewer models) or a pure state transition. The Context Library surface stays the same whether the operator is running the pipeline against one repo or ten.
+Everything else is either external (git host, CI, reviewer models) or a pure state transition. The Auxiliary Mind surface stays the same whether the operator is running the pipeline against one repo or ten.
