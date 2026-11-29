@@ -1,8 +1,11 @@
-# Context Library
+# Auxiliary Mind
 
-[![CI](https://github.com/onideus/context-library/actions/workflows/ci.yml/badge.svg)](https://github.com/onideus/context-library/actions/workflows/ci.yml)
-[![Image Build](https://github.com/onideus/context-library/actions/workflows/image.yml/badge.svg)](https://github.com/onideus/context-library/actions/workflows/image.yml)
-[![Release](https://img.shields.io/github/v/release/onideus/context-library)](https://github.com/onideus/context-library/releases/latest)
+Formerly Context Library.
+See [docs/upgrading-from-context-library.md](docs/upgrading-from-context-library.md) if you have an existing deployment under the old name.
+
+[![CI](https://github.com/onideus/auxiliary-mind/actions/workflows/ci.yml/badge.svg)](https://github.com/onideus/auxiliary-mind/actions/workflows/ci.yml)
+[![Image Build](https://github.com/onideus/auxiliary-mind/actions/workflows/image.yml/badge.svg)](https://github.com/onideus/auxiliary-mind/actions/workflows/image.yml)
+[![Release](https://img.shields.io/github/v/release/onideus/auxiliary-mind)](https://github.com/onideus/auxiliary-mind/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Portable memory for AI assistants that keeps every client in sync: switch tools and pick up exactly where you left off.**
@@ -11,13 +14,13 @@ A personal MCP server that provides persistent operational context, task managem
 
 ## What It Does
 
-AI assistants lose all context between conversations. Context Library solves this by providing MCP tools that any compatible assistant can use to store and retrieve operational state, track tasks, capture permanent knowledge, and search across accumulated history.
+AI assistants lose all context between conversations. Auxiliary Mind solves this by providing MCP tools that any compatible assistant can use to store and retrieve operational state, track tasks, capture permanent knowledge, and search across accumulated history.
 
-The server name is configurable via the `SERVER_NAME` environment variable (default: `context-library`). Name it whatever fits your mental model.
+The server name is configurable via the `SERVER_NAME` environment variable (default: `auxiliary-mind`). Name it whatever fits your mental model.
 
 ## Deployment Tiers
 
-Context Library is designed to be deployed incrementally. Each tier adds functionality on top of the previous one, using Docker Compose file stacking.
+Auxiliary Mind is designed to be deployed incrementally. Each tier adds functionality on top of the previous one, using Docker Compose file stacking.
 
 ### Tier 1: Core (Handoffs Only)
 
@@ -105,7 +108,7 @@ On a fresh host the reranker's first start must be able to reach the Hugging Fac
 > text-embeddings-router --model-id nomic-ai/nomic-embed-text-v2-moe --port 8090
 > ```
 >
-> Then set `EMBEDDING_URL=http://host.docker.internal:8090` (Docker) or `EMBEDDING_URL=http://localhost:8090` (local dev) so Context Library can reach it.
+> Then set `EMBEDDING_URL=http://host.docker.internal:8090` (Docker) or `EMBEDDING_URL=http://localhost:8090` (local dev) so Auxiliary Mind can reach it.
 
 ### Tier 4: + Entity Extraction (Knowledge Graph)
 
@@ -117,7 +120,7 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-co
 
 Extraction is disabled by default (`ENTITY_EXTRACTION_ENABLED=false`) and is fully fire-and-forget: if the provider is unreachable, handoff and note writes still succeed and a warning is logged. Ollama itself is not managed by Compose — point `OLLAMA_BASE_URL` at wherever it runs.
 
-Here Context Library is the caller: it sends your content to a model to extract triples. Chatting with a local model that calls Context Library's tools is the reverse direction, covered in [Local LLM](#local-llm).
+Here Auxiliary Mind is the caller: it sends your content to a model to extract triples. Chatting with a local model that calls Auxiliary Mind's tools is the reverse direction, covered in [Local LLM](#local-llm).
 
 **Additional tools:** `extract_entities`, `create_extraction_run`, `compare_extraction_runs`, `list_extraction_runs`, `list_entities`, `get_entity_relations`
 
@@ -137,7 +140,7 @@ Each component degrades gracefully when unavailable. If Postgres is down, handof
 
 ## The Autonomous Pipeline Pattern
 
-The four content primitives (handoffs, tasks, notes, artifacts) are enough substrate to run an autonomous build pipeline against your own repositories. A planning session stores `ready` artifacts. A separate interceptor process polls `list_artifacts`, claims work by transitioning status to `executing`, runs the artifact content as a prompt against a target repo, opens a PR, gates the merge behind adversarial review + CI, and writes a digest note back to Context Library.
+The four content primitives (handoffs, tasks, notes, artifacts) are enough substrate to run an autonomous build pipeline against your own repositories. A planning session stores `ready` artifacts. A separate interceptor process polls `list_artifacts`, claims work by transitioning status to `executing`, runs the artifact content as a prompt against a target repo, opens a PR, gates the merge behind adversarial review + CI, and writes a digest note back to Auxiliary Mind.
 
 The reference implementation is private. What is documented here is the pattern — the contracts between planner, artifact store, interceptor, and review gate — so you can build your own on top of a Tier 2+ deployment. See [docs/pipeline/](docs/pipeline/README.md) for the full write-up: lifecycle rules, governance model, replication spec, and worked example.
 
@@ -233,8 +236,8 @@ curl http://localhost:3100/health/ready
 ### Setup
 
 ```bash
-git clone https://github.com/onideus/context-library.git
-cd context-library
+git clone https://github.com/onideus/auxiliary-mind.git
+cd auxiliary-mind
 cp .env.example .env
 # Edit .env with your configuration
 ```
@@ -276,7 +279,7 @@ Anything that has to reach the server from another machine, including every clou
 #### Claude Code
 
 ```bash
-claude mcp add --transport http context-library http://localhost:3100/mcp
+claude mcp add --transport http auxiliary-mind http://localhost:3100/mcp
 ```
 
 This uses the default **local** scope: the server is available in the current project only, and the entry is stored in `~/.claude.json`. Other scopes:
@@ -287,7 +290,7 @@ This uses the default **local** scope: the server is available in the current pr
   ```json
   {
     "mcpServers": {
-      "context-library": {
+      "auxiliary-mind": {
         "type": "http",
         "url": "http://localhost:3100/mcp"
       }
@@ -312,7 +315,7 @@ Which setup applies depends on where the server runs.
 ```json
 {
   "mcpServers": {
-    "context-library": {
+    "auxiliary-mind": {
       "command": "npx",
       "args": ["-y", "mcp-remote", "http://127.0.0.1:3100/mcp"]
     }
@@ -337,9 +340,9 @@ Two different pieces are involved when you use a local model:
 - The **model runtime** (Ollama, LM Studio's server, llama.cpp) loads and runs the model.
 - The **MCP client** is the chat application that shows the conversation and calls tools.
 
-Context Library connects to the MCP client, not to the runtime. Some applications are both.
+Auxiliary Mind connects to the MCP client, not to the runtime. Some applications are both.
 
-> This is unrelated to using Ollama as an [entity extraction provider](#tier-4--entity-extraction-knowledge-graph) (Tier 4). There, Context Library calls a model; here, a model's chat client calls Context Library.
+> This is unrelated to using Ollama as an [entity extraction provider](#tier-4--entity-extraction-knowledge-graph) (Tier 4). There, Auxiliary Mind calls a model; here, a model's chat client calls Auxiliary Mind.
 
 #### LM Studio (0.3.17 or later)
 
@@ -348,7 +351,7 @@ LM Studio is both runtime and MCP client. In the app, open the **Program** tab i
 ```json
 {
   "mcpServers": {
-    "context-library": {
+    "auxiliary-mind": {
       "url": "http://localhost:3100/mcp"
     }
   }
@@ -369,13 +372,13 @@ Open WebUI's backend makes the connection, not your browser. When Open WebUI run
 |---|---|
 | Open WebUI running directly on the host (not in Docker) | `http://localhost:3100/mcp` |
 | Open WebUI in Docker Desktop (macOS / Windows) | `http://host.docker.internal:3100/mcp` |
-| Open WebUI in Docker on Linux, Context Library on the default compose file | `http://context-library:3100/mcp` (after joining the network, below) |
-| Open WebUI in Docker on Linux, Context Library run from source (`npm run dev` / `npm start`) | `http://host.docker.internal:3100/mcp`, with `extra_hosts: ["host.docker.internal:host-gateway"]` on the Open WebUI container |
+| Open WebUI in Docker on Linux, Auxiliary Mind on the default compose file | `http://auxiliary-mind:3100/mcp` (after joining the network, below) |
+| Open WebUI in Docker on Linux, Auxiliary Mind run from source (`npm run dev` / `npm start`) | `http://host.docker.internal:3100/mcp`, with `extra_hosts: ["host.docker.internal:host-gateway"]` on the Open WebUI container |
 
-When Context Library runs from source it listens on `0.0.0.0`, so `host-gateway` reaches it (a host firewall that blocks the Docker bridge will still refuse the connection). On Linux, the base compose file publishes the port on `127.0.0.1` only, so `host.docker.internal` / `host-gateway` gets connection refused. Attach Open WebUI to Context Library's compose network instead; inside that network the service is named `context-library` and listens on port `3100`. The network is named `<project>_default`, where the project name defaults to the directory holding the compose files (`context-library_default` for a default clone; check with `docker network ls`). Either connect a running container:
+When Auxiliary Mind runs from source it listens on `0.0.0.0`, so `host-gateway` reaches it (a host firewall that blocks the Docker bridge will still refuse the connection). On Linux, the base compose file publishes the port on `127.0.0.1` only, so `host.docker.internal` / `host-gateway` gets connection refused. Attach Open WebUI to Auxiliary Mind's compose network instead; inside that network the service is named `auxiliary-mind` and listens on port `3100`. The network is named `<project>_default`, where the project name defaults to the directory holding the compose files (`auxiliary-mind_default` for a default clone; check with `docker network ls`). Either connect a running container:
 
 ```bash
-docker network connect context-library_default <open-webui-container>
+docker network connect auxiliary-mind_default <open-webui-container>
 ```
 
 or declare the network in Open WebUI's compose file:
@@ -386,12 +389,12 @@ services:
     # ...existing configuration...
     networks:
       - default
-      - context-library
+      - auxiliary-mind
 
 networks:
-  context-library:
+  auxiliary-mind:
     external: true
-    name: context-library_default
+    name: auxiliary-mind_default
 ```
 
 Reference: [Open WebUI MCP documentation](https://docs.openwebui.com/features/mcp).
@@ -429,10 +432,10 @@ See [Health Checks](#health-checks) for what each field means.
 
 ## External Access with Auth Proxy
 
-To expose Context Library to the internet (required for Claude.ai and other hosted MCP clients), use the auth compose overlay. It bundles [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) (OAuth 2.1 gateway) and a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) connector so the full ingress chain is managed as a single stack:
+To expose Auxiliary Mind to the internet (required for Claude.ai and other hosted MCP clients), use the auth compose overlay. It bundles [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) (OAuth 2.1 gateway) and a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) connector so the full ingress chain is managed as a single stack:
 
 ```
-Internet → cloudflared → mcp-auth-proxy:443 → context-library:3100
+Internet → cloudflared → mcp-auth-proxy:443 → auxiliary-mind:3100
 ```
 
 ### Auth Proxy Setup
@@ -524,14 +527,14 @@ Old SHA-tagged images are pruned weekly (90-day retention). Released images carr
 
 ## Pulling Without Cloning
 
-You can run Context Library directly from the published GHCR image without cloning the repository:
+You can run Auxiliary Mind directly from the published GHCR image without cloning the repository:
 
 ```bash
 # Create a minimal docker-compose.yml
 cat > docker-compose.yml << 'EOF'
 services:
-  context-library:
-    image: ghcr.io/onideus/context-library:latest
+  auxiliary-mind:
+    image: ghcr.io/onideus/auxiliary-mind:latest
     restart: unless-stopped
     ports:
       - "127.0.0.1:3100:3100"
@@ -542,7 +545,7 @@ services:
 EOF
 
 # Create a .env file (see .env.example in the repo for all options)
-echo "SERVER_NAME=context-library" > .env
+echo "SERVER_NAME=auxiliary-mind" > .env
 
 # Start
 docker compose up -d
@@ -615,7 +618,7 @@ To create the ruleset on a fresh copy of the repo, save this as `ruleset.json`:
 ```
 
 ```bash
-gh api -X POST /repos/onideus/context-library/rulesets --input ruleset.json
+gh api -X POST /repos/onideus/auxiliary-mind/rulesets --input ruleset.json
 ```
 
 The `code_scanning` rule needs CodeQL to be running on PRs: enable **default setup** under Settings → Code security → Code scanning first.
@@ -664,7 +667,7 @@ See `.env.example` for all configuration options.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERVER_NAME` | `context-library` | MCP server name (visible to LLM clients as the tool namespace) |
+| `SERVER_NAME` | `auxiliary-mind` | MCP server name (visible to LLM clients as the tool namespace) |
 | `MCP_PORT` | `3100` | Server port |
 | `DATA_DIR` | `./data` | Handoff file storage path |
 | `RETENTION_COUNT` | `0` | Max handoff files to retain (`0` = unlimited) |
@@ -684,8 +687,8 @@ See `.env.example` for all configuration options.
 | `PGUSER` | — | PostgreSQL user |
 | `PGPASSWORD` | — | PostgreSQL password |
 | `PGDATABASE` | — | PostgreSQL database name |
-| `POSTGRES_DB` | `context_library` | Database created by the Postgres container (used by compose) |
-| `POSTGRES_USER` | `cl` | Superuser created by the Postgres container (used by compose) |
+| `POSTGRES_DB` | `auxiliary_mind` | Database created by the Postgres container (used by compose) |
+| `POSTGRES_USER` | `auxmind` | Superuser created by the Postgres container (used by compose) |
 | `POSTGRES_PASSWORD` | — | Password for that user (used by compose; required for Tier 2) |
 
 ### Embeddings (Tier 3)
