@@ -54,7 +54,7 @@ permissions:
   security-events: read
 
 env:
-  IMAGE: ghcr.io/onideus/context-library
+  IMAGE: ghcr.io/onideus/auxiliary-mind
 
 jobs:
   release:
@@ -373,6 +373,6 @@ jobs:
           url: ${{ secrets.NTFY_URL }}
           token: ${{ secrets.NTFY_TOKEN }}
           title: "Release ${{ job.status }}: v${{ steps.version.outputs.version || '?' }}"
-          message: Context Library v${{ steps.version.outputs.version || '?' }} — release ${{ job.status == 'success' && 'published' || 'FAILED' }}
+          message: Auxiliary Mind v${{ steps.version.outputs.version || '?' }} — release ${{ job.status == 'success' && 'published' || 'FAILED' }}
           priority: ${{ job.status == 'success' && 'default' || 'urgent' }}
           tags: ${{ job.status == 'success' && 'rocket' || 'rotating_light' }}

@@ -10,7 +10,7 @@ permissions:
 
 env:
   OWNER: onideus
-  PACKAGE: context-library
+  PACKAGE: auxiliary-mind
   RETENTION_DAYS: 90
 
 jobs:

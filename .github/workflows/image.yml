@@ -46,7 +46,7 @@ jobs:
         run: |
           docker build \
             --build-arg APP_VERSION=0.0.0-sha.${{ steps.sha.outputs.short_sha }} \
-            -t ghcr.io/onideus/context-library:sha-${{ steps.sha.outputs.short_sha }} \
+            -t ghcr.io/onideus/auxiliary-mind:sha-${{ steps.sha.outputs.short_sha }} \
             .
 
       # Trivy is the only vulnerability scan in the pipeline. It replaced the
@@ -67,7 +67,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ghcr.io/onideus/context-library:sha-${{ steps.sha.outputs.short_sha }}
+          image-ref: ghcr.io/onideus/auxiliary-mind:sha-${{ steps.sha.outputs.short_sha }}
           scanners: vuln
           vuln-type: os,library
           severity: HIGH,CRITICAL
@@ -83,7 +83,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push SHA-tagged image to GHCR
-        run: docker push ghcr.io/onideus/context-library:sha-${{ steps.sha.outputs.short_sha }}
+        run: docker push ghcr.io/onideus/auxiliary-mind:sha-${{ steps.sha.outputs.short_sha }}
 
       - name: Notify on completion
         if: always()

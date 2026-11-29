@@ -15,21 +15,21 @@ jobs:
       postgres:
         image: pgvector/pgvector:pg16
         env:
-          POSTGRES_DB: cl_test
-          POSTGRES_USER: cl
+          POSTGRES_DB: auxmind_test
+          POSTGRES_USER: auxmind
           POSTGRES_PASSWORD: test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U cl -d cl_test"
+          --health-cmd "pg_isready -U auxmind -d auxmind_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
     env:
       PGHOST: localhost
       PGPORT: 5432
-      PGDATABASE: cl_test
-      PGUSER: cl
+      PGDATABASE: auxmind_test
+      PGUSER: auxmind
       PGPASSWORD: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,6 +68,6 @@ jobs:
             CI ${{ job.status }}: ${{ github.event_name == 'pull_request'
             && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
             || format('Push to {0}', github.ref_name) }}
-          message: Build ${{ job.status }} for context-library
+          message: Build ${{ job.status }} for auxiliary-mind
           priority: ${{ job.status == 'success' && 'default' || 'high' }}
           tags: ${{ job.status == 'success' && 'white_check_mark' || 'x' }}
