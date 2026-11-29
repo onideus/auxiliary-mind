@@ -19,7 +19,7 @@ import { join } from "node:path";
  * it.skipIf with a flag assigned in beforeAll — Vitest resolves skipIf
  * predicates during test collection, which runs before beforeAll.
  *
- * Uses a dedicated database (cl_test_task_summary) so count assertions
+ * Uses a dedicated database (auxmind_test_task_summary) so count assertions
  * can be exact without interference from the other Postgres-gated suites
  * that run in parallel.
  */
@@ -28,8 +28,8 @@ const TEST_PORT = 3191;
 const BASE_URL = `http://localhost:${TEST_PORT}`;
 const TEST_DATA_DIR = join(process.cwd(), "data", "test-task-summary");
 
-const PG_DATABASE = "cl_test_task_summary";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_task_summary";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

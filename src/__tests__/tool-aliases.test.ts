@@ -27,8 +27,8 @@ const PORT_OFF = 3188;
 const DATA_ON = join(process.cwd(), "data", "test-tool-aliases-on");
 const DATA_OFF = join(process.cwd(), "data", "test-tool-aliases-off");
 
-const PG_DATABASE = "cl_test_tool_aliases";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_tool_aliases";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

@@ -19,7 +19,7 @@ import type {
  *
  * Design: docs/design/note-lifecycle.md (§3 schema + trigger, §5 store,
  * §7 delete splice). No server is spawned: the store helpers are called
- * directly against a disposable database, "cl_test_note_store", which this
+ * directly against a disposable database, "auxmind_test_note_store", which this
  * file creates if missing and wipes on start.
  *
  * Requires a running PostgreSQL instance (see tasks.test.ts for setup). When
@@ -27,8 +27,8 @@ import type {
  * always runs.
  */
 
-const PG_DATABASE = "cl_test_note_store";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_note_store";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

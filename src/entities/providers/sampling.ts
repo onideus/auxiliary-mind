@@ -3,7 +3,7 @@
  *
  * Uses the MCP sampling/createMessage primitive to request entity extraction
  * from the connected client's LLM. Extraction quality scales with whatever
- * model the user's client is running — Context Library does not manage API
+ * model the user's client is running — Auxiliary Mind does not manage API
  * keys or model selection for this provider.
  *
  * CONSTRAINT: This provider can only be used during tool execution within an

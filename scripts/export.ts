@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * export — deployment-portable backup of a Context Library instance.
+ * export — deployment-portable backup of an Auxiliary Mind instance.
  *
  * Produces a single .tar.gz that contains:
  *   - `manifest.json` — app version, applied migrations, embedding model +
@@ -32,7 +32,7 @@
  *   npm run export -- --include-embeddings
  *
  * The output tarball is named:
- *   context-library-<app_version>-<YYYYMMDDTHHmmssZ>.tar.gz
+ *   auxiliary-mind-<app_version>-<YYYYMMDDTHHmmssZ>.tar.gz
  * so the same operator running two exports in quick succession never
  * overwrites the previous file.
  *
@@ -349,7 +349,7 @@ async function main(): Promise<void> {
     .toISOString()
     .replace(/\.\d{3}Z$/, "Z")
     .replace(/[-:]/g, "");
-  const tarballName = `context-library-${appVersion}-${stamp}.tar.gz`;
+  const tarballName = `auxiliary-mind-${appVersion}-${stamp}.tar.gz`;
   await ensureDir(args.outDir);
   const tarballPath = join(args.outDir, tarballName);
 
@@ -358,7 +358,7 @@ async function main(): Promise<void> {
     console.log("[export] --include-embeddings: embeddings table will be shipped");
   }
 
-  const staging = await mkdtemp(join(tmpdir(), "cl-export-"));
+  const staging = await mkdtemp(join(tmpdir(), "auxmind-export-"));
   const tablesStaging = join(staging, "tables");
   await ensureDir(tablesStaging);
 

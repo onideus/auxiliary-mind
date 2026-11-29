@@ -22,8 +22,8 @@ const TEST_DATA_DIR = join(process.cwd(), "data", "test-artifacts");
 // supplied content_hash values.
 const FAKE_HASH = "deadbeef".repeat(8);
 
-const PG_DATABASE = "cl_test_artifacts";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_artifacts";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

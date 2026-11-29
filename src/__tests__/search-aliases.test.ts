@@ -12,7 +12,7 @@ describe("expandQuery (search alias expansion)", () => {
   let aliasFile: string;
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), "cl-aliases-"));
+    tmpDir = mkdtempSync(join(tmpdir(), "auxmind-aliases-"));
     aliasFile = join(tmpDir, "search-aliases.json");
     process.env.SEARCH_ALIAS_PATH = aliasFile;
     vi.resetModules();
@@ -42,7 +42,7 @@ describe("expandQuery (search alias expansion)", () => {
   });
 
   it("does NOT expand when the key only appears as a substring", async () => {
-    writeFileSync(aliasFile, JSON.stringify({ CB: "Context Library" }));
+    writeFileSync(aliasFile, JSON.stringify({ CB: "Auxiliary Mind" }));
     const { expandQuery } = await import("../tools/search-aliases.js");
     // "CB" is a substring of "SCBRS" — must not trigger expansion.
     const result = expandQuery("SCBRS alert analysis");
