@@ -1,11 +1,11 @@
 # OAuth 2.1 authentication via mcp-auth-proxy + Cloudflare Tunnel ingress.
-# Required for exposing Context Library to the internet.
+# Required for exposing Auxiliary Mind to the internet.
 # Requires an OIDC provider (Auth0, Google, etc.) and a named Cloudflare
 # Tunnel whose public hostname routes to https://mcp-auth-proxy:443.
 # See README.md for configuration details.
 #
 # Full ingress chain managed by this stack:
-#   Internet → cloudflared → mcp-auth-proxy:443 → context-library:3100
+#   Internet → cloudflared → mcp-auth-proxy:443 → auxiliary-mind:3100
 
 services:
   mcp-auth-proxy:
@@ -30,7 +30,7 @@ services:
       - ${AUTH0_CLIENT_SECRET}
       - --oidc-allowed-users
       - ${ALLOWED_USERS}
-      - http://context-library:3100
+      - http://auxiliary-mind:3100
     volumes:
       - ./proxy-data:/data
       - ./proxy-certs:/certs:ro
@@ -44,7 +44,7 @@ services:
   # tunnel starts routing traffic.
   cloudflared:
     image: cloudflare/cloudflared:latest
-    container_name: context-library-tunnel
+    container_name: auxiliary-mind-tunnel
     restart: unless-stopped
     command: tunnel run
     environment:
@@ -52,6 +52,6 @@ services:
     depends_on:
       - mcp-auth-proxy
 
-  context-library:
+  auxiliary-mind:
     expose:
       - "3100"
