@@ -19,8 +19,9 @@ document is for owners of an existing deployment under the old name.
 The `pgvector/pgvector:pg16` image applies `POSTGRES_DB` and `POSTGRES_USER`
 only when it initializes an *empty* data directory. An existing database on
 `./data/postgres` keeps its old database and role names regardless of the
-new compose defaults — you either keep the old values (Route A) or rename
-the database yourself (Route B or C). The old image name receives no further
+new compose defaults — you either keep the old values (Route A), recreate
+the database under the new names and import into it (Route B), or rename the
+database and role in place (Route C). The old image name receives no further
 releases; the image and service names move to `auxiliary-mind` as soon as
 you take the new compose files, whichever route you pick.
 
@@ -51,13 +52,15 @@ Nothing else changes.
 
 ## Route B — export and import (recommended)
 
-1. On the old install: `npm run export`.
+1. On the old install, export to a directory outside `./data` (the default,
+   `<DATA_DIR>/exports/`, would be moved aside with it in step 2):
+   `npm run export -- --out <dir outside ./data>`.
 2. Move the old `./data` aside and keep it until the import below is
    verified — Postgres only applies new `POSTGRES_DB`/`POSTGRES_USER` values
    to an empty data directory, and `npm run import` refuses a non-empty
    destination.
 3. Start the new stack against the now-empty `./data`.
-4. `npm run import <tarball>`.
+4. `npm run import <dir outside ./data>/<tarball>`.
 
 See [docs/backup-restore.md](backup-restore.md) for the full reference.
 
@@ -85,10 +88,15 @@ Do these steps **before** switching to the new compose files.
    The temporary role is needed because PostgreSQL will not let the current
    session's role rename itself, and will not let a session rename the
    database it is currently connected to.
-4. Reconnect as `auxmind` with the original password and drop the temporary
-   role (`DROP ROLE temp_admin;`). A SCRAM-SHA-256 password survives the
-   role rename; an MD5-stored password is cleared by it and must be set
-   again.
+4. Still as `temp_admin`, set the `auxmind` password to the
+   `POSTGRES_PASSWORD` value in your `.env`:
+   ```sql
+   ALTER ROLE auxmind PASSWORD '<POSTGRES_PASSWORD from .env>';
+   ```
+   A SCRAM-SHA-256 password survives the role rename, but an MD5-stored
+   password is cleared by it, so setting it here works either way. Then
+   reconnect as `auxmind` with that password and drop the temporary role
+   (`DROP ROLE temp_admin;`).
 5. Take the new compose files, set `POSTGRES_DB=auxiliary_mind` and
    `POSTGRES_USER=auxmind` in `.env` (or remove both lines), and start with
    `--remove-orphans`.
