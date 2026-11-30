@@ -44,7 +44,7 @@ function warnEntityToolsOnce(raw: string, msg: string): void {
 }
 
 export const config = {
-  serverName: process.env.SERVER_NAME ?? "context-library",
+  serverName: process.env.SERVER_NAME ?? "auxiliary-mind",
   port: parseInt(process.env.MCP_PORT ?? "3100", 10),
   dataDir: process.env.DATA_DIR ?? "./data",
   retentionCount: parseInt(process.env.RETENTION_COUNT ?? "0", 10),

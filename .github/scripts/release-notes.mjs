@@ -232,7 +232,7 @@ if (report) {
 const short = FULL_SHA.slice(0, 7);
 const today = new Date().toISOString().slice(0, 10);
 const out = [];
-out.push(`# Context Library v${VERSION}`, "");
+out.push(`# Auxiliary Mind v${VERSION}`, "");
 out.push(
   `Released ${today} from [\`${short}\`](${repoUrl}/commit/${FULL_SHA})` +
     (prevTag ? `, ${commits.length} merged change${commits.length === 1 ? "" : "s"} since ${prevTag}.` : "."),

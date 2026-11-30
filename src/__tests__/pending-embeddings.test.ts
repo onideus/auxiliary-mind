@@ -13,8 +13,8 @@ import { join } from "node:path";
  * directly and stub the connectivity check through environment state.
  */
 
-const PG_DATABASE = "cl_test_pending";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_pending";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

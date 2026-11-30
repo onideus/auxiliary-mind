@@ -1,16 +1,18 @@
-# Context Library
+# Auxiliary Mind
 
 > **Last verified:** October 2026 (v0.12.0, note-lifecycle PR on top of commit b4bc6a1). If this file seems wrong, it probably is — check the source.
 
+This project was formerly named Context Library; older issues, PRs and commit messages use that name.
+
 ## What This Is
 
-Context Library is a personal MCP (Model Context Protocol) server that gives AI assistants persistent memory across conversations. It stores operational state, tracks tasks, and provides semantic search over accumulated history. Single-user, model-agnostic, Docker-ready.
+Auxiliary Mind is a personal MCP (Model Context Protocol) server that gives AI assistants persistent memory across conversations. It stores operational state, tracks tasks, and provides semantic search over accumulated history. Single-user, model-agnostic, Docker-ready.
 
-The problem it solves: AI assistants lose all context between sessions. Context Library provides MCP tools that any compatible client (Claude Code, Claude Desktop, Claude.ai, local-model clients, etc.) can call to store and retrieve state, so the next conversation picks up where the last one left off.
+The problem it solves: AI assistants lose all context between sessions. Auxiliary Mind provides MCP tools that any compatible client (Claude Code, Claude Desktop, Claude.ai, local-model clients, etc.) can call to store and retrieve state, so the next conversation picks up where the last one left off.
 
 ## Open Source Project
 
-**Context Library is a public, open-source repository.** Every file, commit, comment, test fixture, seed data entry, documentation snippet, and CI/CD artifact is visible to the world. All work on this project must be evaluated through that lens before it is committed.
+**Auxiliary Mind is a public, open-source repository.** Every file, commit, comment, test fixture, seed data entry, documentation snippet, and CI/CD artifact is visible to the world. All work on this project must be evaluated through that lens before it is committed.
 
 This is not a corporate compliance checkbox — it is an architectural constraint that shapes every decision. Code that works correctly but leaks private information is a shipping defect.
 
@@ -394,11 +396,11 @@ The `/sync/*` HTTP endpoints are NOT MCP tools. The iOS Phase 1a client can't pa
 2. Production stage: `node:22-slim`, non-root `appuser` (UID 999), `npm ci --omit=dev`, copy `dist/` and migration SQL files. Bakes the `APP_VERSION` build arg into the image env (see Environment Variables for who sets it).
 
 **Compose stacking** (additive overlays):
-- `docker-compose.yml` — Base: context-library container, binds `127.0.0.1:3100`, mounts `./data`.
-- `docker-compose.postgres.yml` — Adds Postgres (pgvector/pgvector:pg16), healthcheck, PG* env vars injected into context-library. Data at `./data/postgres`.
+- `docker-compose.yml` — Base: auxiliary-mind container, binds `127.0.0.1:3100`, mounts `./data`.
+- `docker-compose.postgres.yml` — Adds Postgres (pgvector/pgvector:pg16), healthcheck, PG* env vars injected into auxiliary-mind. Data at `./data/postgres`.
 - `docker-compose.embeddings.yml` — Adds TEI via `--profile` flag: `embeddings-gpu` (CUDA/NVIDIA), `embeddings-cpu` (x86_64), `embeddings-arm64` (Apple Silicon/ARM servers). Reranker profiles: `reranker-gpu`, `reranker-cpu`, `reranker-arm64`. All profiles use network alias `embeddings`/`reranker` so URLs stay the same. With no profile, no TEI or reranker service starts.
 - `docker-compose.auth.yml` — Adds mcp-auth-proxy for OAuth 2.1. No ports published (needs tunnel). Mounts `./proxy-data` and `./proxy-certs`.
-- `docker-compose.entities.yml` — Passes entity extraction env vars (ENTITY_EXTRACTION_*, OLLAMA_*) into the context-library container for Tier 4 entity graph extraction. Adds no services — Ollama runs externally and is not managed by Compose. Extraction is disabled by default.
+- `docker-compose.entities.yml` — Passes entity extraction env vars (ENTITY_EXTRACTION_*, OLLAMA_*) into the auxiliary-mind container for Tier 4 entity graph extraction. Adds no services — Ollama runs externally and is not managed by Compose. Extraction is disabled by default.
 
 **Postgres Dockerfile** (`postgres.Dockerfile`): Single line — `FROM pgvector/pgvector:pg16`. Referenced by `docker-compose.postgres.yml`.
 
@@ -419,7 +421,7 @@ CI does NOT validate Docker Compose configuration or startup. Run `scripts/test-
 Env var reads are centralized in `src/config.ts`, except `APP_VERSION` and `LOG_RESPONSE_BODIES` (read in `src/server.ts`) and the standard `PG*` variables (read by `pg` via `src/db/client.ts`). See `.env.example` and the README env tables for the full list.
 
 Key variables:
-- `SERVER_NAME` (default: `context-library`) — MCP server name visible to clients.
+- `SERVER_NAME` (default: `auxiliary-mind`) — MCP server name visible to clients.
 - `MCP_PORT` (default: `3100`) — Server port.
 - `DATA_DIR` (default: `./data`) — Handoff file storage path.
 - `RETENTION_COUNT` (default: `0`, unlimited) — Max handoff files to retain before pruning oldest. Never applies to `handoffs/archive/`.

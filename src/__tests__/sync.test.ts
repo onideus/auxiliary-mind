@@ -37,8 +37,8 @@ const BASE_URL = `http://localhost:${TEST_PORT}`;
 const TEST_DATA_DIR = join(process.cwd(), "data", "test-sync");
 const BEARER = "test-bearer-token-abcdef123456";
 
-const PG_DATABASE = "cl_test_sync";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_sync";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

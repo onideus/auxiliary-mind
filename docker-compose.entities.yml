@@ -1,7 +1,7 @@
 # Entity extraction configuration overlay (Tier 4)
 #
 # Passes Ollama connection and entity extraction env vars into the
-# context-library container. Ollama runs externally (typically on a
+# auxiliary-mind container. Ollama runs externally (typically on a
 # GPU-equipped machine alongside TEI) — it is not managed by Compose.
 # Set OLLAMA_BASE_URL to the address where Ollama is reachable from the
 # host running this stack (e.g. http://<ollama-host>:11434).
@@ -17,7 +17,7 @@
 # handoff/note writes still succeed and a warning is logged.
 
 services:
-  context-library:
+  auxiliary-mind:
     environment:
       # Set to true to enable background entity extraction on handoff/note writes
       - ENTITY_EXTRACTION_ENABLED=${ENTITY_EXTRACTION_ENABLED:-false}

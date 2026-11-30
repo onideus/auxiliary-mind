@@ -1,8 +1,8 @@
-# Context Library — Roadmap
+# Auxiliary Mind — Roadmap
 
 ## Design Philosophy: Four Primitives
 
-Context Library is built around four distinct data types that map to four questions:
+Auxiliary Mind is built around four distinct data types that map to four questions:
 
 - **Handoffs** → *Where am I?* — Operational state captured at session boundaries. Ephemeral, append-only, scoped by time.
 - **Tasks** → *What do I need to do?* — Action items with lifecycles (open → completed/cancelled/deferred). Queryable, filterable, finite.
@@ -123,7 +123,7 @@ The whole system currently depends on the model *choosing* to call `create_hando
 **Rough design:**
 
 - **Client integration package** (`integrations/claude-code/`, shipped as a documented plugin/skill): Claude Code hook definitions plus a thin hook client — a small script that speaks JSON-RPC directly to `POST /mcp` (no MCP client library needed for single tool calls).
-- **Capture (`SessionEnd` + `PreCompact` hooks):** auto-store a handoff on every session boundary. Always captures mechanical state (cwd, git branch, dirty-file summary, timestamp, session label); includes model-authored handoff content when the session produced one; degrades to mechanical-only when it didn't. A session that never calls a single CB tool still produces a handoff.
+- **Capture (`SessionEnd` + `PreCompact` hooks):** auto-store a handoff on every session boundary. Always captures mechanical state (cwd, git branch, dirty-file summary, timestamp, session label); includes model-authored handoff content when the session produced one; degrades to mechanical-only when it didn't. A session that never calls a single Auxiliary Mind tool still produces a handoff.
 - **Recall (`SessionStart` hook):** pre-fetch `get_latest_handoff` (which already carries the server-computed `task_summary`) plus the context envelope, and inject the result as hook context — recall becomes default-on instead of hoping the model searches.
 - **Auth:** hooks target localhost directly in local deployments; for proxied deployments, document a hook-side bearer token pass-through. No server-side auth changes (auth stays at the boundary).
 - **Scope:** MCP tools remain the interactive/manual path and the path for non-hook clients. Other assistants' equivalents (Cursor rules, AGENTS.md) stay under the LLM bootstrap files Horizon item.

@@ -3,29 +3,29 @@ services:
     build:
       context: .
       dockerfile: postgres.Dockerfile
-    container_name: context-library-postgres
+    container_name: auxiliary-mind-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-context_library}
-      POSTGRES_USER: ${POSTGRES_USER:-cl}
+      POSTGRES_DB: ${POSTGRES_DB:-auxiliary_mind}
+      POSTGRES_USER: ${POSTGRES_USER:-auxmind}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     ports:
       - "127.0.0.1:5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cl} -d ${POSTGRES_DB:-context_library}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-auxmind} -d ${POSTGRES_DB:-auxiliary_mind}"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  context-library:
+  auxiliary-mind:
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       - PGHOST=postgres
       - PGPORT=5432
-      - PGUSER=${POSTGRES_USER:-cl}
+      - PGUSER=${POSTGRES_USER:-auxmind}
       - PGPASSWORD=${POSTGRES_PASSWORD}
-      - PGDATABASE=${POSTGRES_DB:-context_library}
+      - PGDATABASE=${POSTGRES_DB:-auxiliary_mind}

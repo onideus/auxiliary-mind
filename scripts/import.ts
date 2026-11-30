@@ -1,11 +1,11 @@
 #!/usr/bin/env tsx
 /**
- * import — restore a Context Library instance from an export tarball.
+ * import — restore an Auxiliary Mind instance from an export tarball.
  *
  * Intended flow:
  *   1. Set up a fresh deployment (Postgres up, schema empty or new)
  *   2. Point env vars at it (PG*, DATA_DIR)
- *   3. `npm run import path/to/context-library-<ver>-<stamp>.tar.gz`
+ *   3. `npm run import path/to/auxiliary-mind-<ver>-<stamp>.tar.gz`
  *
  * Order of operations (each step happens only if every earlier one passed):
  *   1. Check the tarball itself: every JSONL row count must match the
@@ -522,7 +522,7 @@ async function main(): Promise<void> {
   if (args.force) console.log("[import] --force: existing content will be wiped");
 
   // Extract into a temp dir. Cleaned up unconditionally.
-  const staging = await mkdtemp(join(tmpdir(), "cl-import-"));
+  const staging = await mkdtemp(join(tmpdir(), "auxmind-import-"));
   try {
     await extractTarball(args.tarball, staging);
 

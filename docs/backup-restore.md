@@ -1,6 +1,6 @@
 # Backup, Export & Restore
 
-Context Library ships two scripts — `npm run export` and `npm run import` —
+Auxiliary Mind ships two scripts — `npm run export` and `npm run import` —
 that together provide a supported way to back up a deployment, move it to
 new hardware, and migrate embedding models. The mechanism is intentionally
 boring: one tarball per export, JSONL per table, a `manifest.json` that
@@ -12,7 +12,7 @@ so that stays true.
 ## What an export contains
 
 A single gzipped tarball named
-`context-library-<app_version>-<YYYYMMDDTHHmmssZ>.tar.gz` with:
+`auxiliary-mind-<app_version>-<YYYYMMDDTHHmmssZ>.tar.gz` with:
 
 - `manifest.json` — app version, applied migrations, embedding model +
   dimensions at export time, per-table row counts, distinct handoff schema
@@ -25,6 +25,10 @@ A single gzipped tarball named
   `COMPACTION_MODE=archive`, plus any `rehydrate-handoffs` sidecars. For a
   compacted handoff this is the only full copy, so it is always exported.
   `manifest.json` records its size as `handoff_archive_file_count`.
+
+A tarball produced under the project's former name, `context-library-*`,
+imports unchanged — `npm run import` accepts any path and does not check the
+file name.
 
 Embeddings are **excluded by default**. They are recomputable, they inflate
 the tarball substantially (~2 KiB per chunk), and re-embedding at import
@@ -83,7 +87,7 @@ filesystem, full stop. Ship it to backup storage yourself.
 
 ```bash
 # Restore into a fresh, empty deployment
-npm run import /mnt/backups/context-library-0.11.0-20260706T140312Z.tar.gz
+npm run import /mnt/backups/auxiliary-mind-0.11.0-20260706T140312Z.tar.gz
 
 # Preview what would happen without touching the database or filesystem
 npm run import <tarball> -- --dry-run
@@ -199,7 +203,7 @@ inside the container):
 
 ```
 # Every night at 03:15, run an export into a private backup dir.
-15 3 * * *   cd /opt/context-library && npm run export -- --out /var/backups/context-library/
+15 3 * * *   cd /opt/auxiliary-mind && npm run export -- --out /var/backups/auxiliary-mind/
 ```
 
 For a versioned backup, point `--out` at a directory that's a git working
@@ -224,12 +228,12 @@ You do not have a backup until you have restored from it. The recommended
 drill:
 
 1. `npm run export -- --out ./drill/` on the live deployment.
-2. Bring up a scratch Postgres and set `PGDATABASE=cl_drill` (or any
+2. Bring up a scratch Postgres and set `PGDATABASE=auxmind_drill` (or any
    throwaway db).
 3. Set `DATA_DIR=./drill/data-fresh` and create the directory.
-4. `npm run import ./drill/context-library-*.tar.gz -- --dry-run` and eyeball
+4. `npm run import ./drill/auxiliary-mind-*.tar.gz -- --dry-run` and eyeball
    the plan — every table's post-import count should equal the manifest.
-5. `npm run import ./drill/context-library-*.tar.gz`.
+5. `npm run import ./drill/auxiliary-mind-*.tar.gz`.
 6. Spot-verify:
    - `psql $PG* -c 'select count(*) from tasks; select count(*) from notes; select count(*) from note_versions; select count(*) from artifacts;'`
      match the manifest.

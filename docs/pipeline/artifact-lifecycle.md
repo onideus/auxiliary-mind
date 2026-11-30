@@ -29,7 +29,7 @@ Understanding the *meaning* of a state matters more than memorizing the transiti
 
 ### draft — human review pending
 
-The artifact exists in Context Library. It is searchable and retrievable, but it should not be acted on yet. `draft` means: **an operator has not yet said this is fit to run.**
+The artifact exists in Auxiliary Mind. It is searchable and retrievable, but it should not be acted on yet. `draft` means: **an operator has not yet said this is fit to run.**
 
 New artifacts default to `draft` when `status` is omitted on `create_artifact`. A planning session should almost always leave its output in `draft` — the promotion to `ready` is a separate step, ideally taken by a human who has actually read the artifact.
 

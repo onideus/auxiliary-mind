@@ -1,11 +1,11 @@
-# Contributing to Context Library
+# Contributing to Auxiliary Mind
 
-Thank you for your interest in contributing. Context Library is a personal cognitive infrastructure tool — contributions that improve reliability, documentation, and deployment flexibility are especially welcome.
+Thank you for your interest in contributing. Auxiliary Mind is a personal cognitive infrastructure tool — contributions that improve reliability, documentation, and deployment flexibility are especially welcome.
 
 ## Getting Started
 
 1. Fork the repository
-2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/context-library.git`
+2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/auxiliary-mind.git`
 3. Install dependencies: `npm install`
 4. Create a branch: `git checkout -b your-feature`
 
@@ -35,10 +35,10 @@ Tests use Vitest. The `dist/` directory is excluded from test discovery to preve
 Database-backed tests (tasks, notes, artifacts, sync, export/import, and entity tools) require a running PostgreSQL instance. Without Postgres, these tests are automatically skipped. To run the full suite:
 
 ```bash
-docker run --rm -p 5432:5432 -e POSTGRES_DB=cl_test -e POSTGRES_USER=cl -e POSTGRES_PASSWORD=test pgvector/pgvector:pg16
+docker run --rm -p 5432:5432 -e POSTGRES_DB=auxmind_test -e POSTGRES_USER=auxmind -e POSTGRES_PASSWORD=test pgvector/pgvector:pg16
 ```
 
-Each Postgres-gated test file auto-creates and resets its own dedicated database (e.g., `cl_test_tasks`, `cl_test_notes`), so the full suite is safe to run with Vitest's default file parallelism — plain `npm test` works.
+Each Postgres-gated test file auto-creates and resets its own dedicated database (e.g., `auxmind_test_tasks`, `auxmind_test_notes`), so the full suite is safe to run with Vitest's default file parallelism — plain `npm test` works.
 
 ## Pull Requests
 
@@ -53,7 +53,7 @@ Each Postgres-gated test file auto-creates and resets its own dedicated database
 
 ## Architecture Decisions
 
-Context Library is built around a few core principles:
+Auxiliary Mind is built around a few core principles:
 
 - **Tiered deployment.** Every feature degrades gracefully. Core handoffs work without Postgres. Task search works without embeddings. Never add a hard dependency on an upper tier.
 - **Append-only handoffs.** Edits create new files via `update_handoff`, which merges with the latest state. The only rewrite of a stored handoff is compaction of a superseded one, governed by `COMPACTION_MODE` (the default `archive` mode keeps a byte-exact copy first). Never add another path that mutates a stored handoff.

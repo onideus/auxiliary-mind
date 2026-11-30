@@ -8,7 +8,7 @@ import { join } from "node:path";
  * Task tool integration tests.
  *
  * These tests require a running PostgreSQL instance. Set PG* env vars
- * or run: docker run --rm -p 5432:5432 -e POSTGRES_DB=cl_test -e POSTGRES_USER=cl -e POSTGRES_PASSWORD=test pgvector/pgvector:pg16
+ * or run: docker run --rm -p 5432:5432 -e POSTGRES_DB=auxmind_test -e POSTGRES_USER=auxmind -e POSTGRES_PASSWORD=test pgvector/pgvector:pg16
  *
  * If Postgres is not available, the entire suite is skipped gracefully
  * via describe.skipIf at module load (top-level await). Do NOT use
@@ -24,8 +24,8 @@ const TEST_DATA_DIR = join(process.cwd(), "data", "test-tasks");
 
 // Dedicated per-suite database so count assertions and migrations cannot
 // race with the other Postgres-gated suites running in parallel.
-const PG_DATABASE = "cl_test_tasks";
-const PG_USER = process.env.PGUSER ?? "cl";
+const PG_DATABASE = "auxmind_test_tasks";
+const PG_USER = process.env.PGUSER ?? "auxmind";
 const PG_PASSWORD = process.env.PGPASSWORD ?? "test";
 const PG_HOST = process.env.PGHOST ?? "localhost";
 const PG_PORT = process.env.PGPORT ?? "5432";

@@ -273,7 +273,7 @@ describe("MCP Tools", () => {
           energy_level: "medium",
           mood: "calm",
         },
-        active_context: { project: "context-library", phase: "testing" },
+        active_context: { project: "auxiliary-mind", phase: "testing" },
         tasks: {
           completed: ["phase 1"],
           open: ["phase 2"],

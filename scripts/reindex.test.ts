@@ -301,7 +301,7 @@ describe("scripts/reindex.ts as a process", () => {
   });
 
   it("exits 1 for handoffs when DATA_DIR has no handoff files, before the embedding server", () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "cl-reindex-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "auxmind-reindex-"));
     try {
       mkdirSync(join(dataDir, "handoffs"));
       const res = runScriptSync("scripts/reindex.ts", ["--types", "handoff", "--include-handoffs"], {
@@ -318,7 +318,7 @@ describe("scripts/reindex.ts as a process", () => {
   });
 
   it("exits 1 for handoffs when DATA_DIR has no handoffs directory, before the embedding server", () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "cl-reindex-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "auxmind-reindex-"));
     try {
       const res = runScriptSync("scripts/reindex.ts", ["--types", "handoff", "--include-handoffs"], {
         ...env,
@@ -334,7 +334,7 @@ describe("scripts/reindex.ts as a process", () => {
   });
 
   it("exits 1 for handoffs when DATA_DIR/handoffs is a file, before the embedding server", () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "cl-reindex-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "auxmind-reindex-"));
     try {
       writeFileSync(join(dataDir, "handoffs"), "");
       const res = runScriptSync("scripts/reindex.ts", ["--types", "handoff", "--include-handoffs"], {

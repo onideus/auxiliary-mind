@@ -1,8 +1,8 @@
 services:
-  context-library:
+  auxiliary-mind:
     # build: .  # Uncomment for local builds, comment out 'image:' below
-    image: ghcr.io/onideus/context-library:latest
-    container_name: context-library
+    image: ghcr.io/onideus/auxiliary-mind:latest
+    container_name: auxiliary-mind
     restart: unless-stopped
     ports:
       - "127.0.0.1:3100:3100"

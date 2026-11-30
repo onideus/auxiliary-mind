@@ -59,7 +59,7 @@ export function registerPrompts(server: McpServer): void {
   server.prompt(
     "plan",
     "Load task and artifact state before planning new work. Prevents duplicate task creation and contradictory decisions.",
-    { area: z.string().describe("Work area to plan (e.g., 'context-library', 'pipeline', 'demo')") },
+    { area: z.string().describe("Work area to plan (e.g., 'auxiliary-mind', 'pipeline', 'demo')") },
     async (args) => ({
       messages: [
         {

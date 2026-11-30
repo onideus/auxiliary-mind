@@ -8,7 +8,7 @@
  * always registered (no deprecated aliases, no entity-graph tools);
  * tool-budget.test.ts checks this and the length cap.
  */
-export const SERVER_INSTRUCTIONS = `Context Library is persistent memory shared across conversations and clients. It holds four kinds of content; put each piece of information in the right one.
+export const SERVER_INSTRUCTIONS = `Auxiliary Mind is persistent memory shared across conversations and clients. It holds four kinds of content; put each piece of information in the right one.
 
 - Handoffs: session state: where work stopped, what is in progress, how to approach the user next time. Short-lived; older handoffs are compacted. create_handoff saves the full state, update_handoff changes part of it.
 - Tasks: action items with a lifecycle (open, completed, deferred, cancelled). The tasks table is the authoritative task store: do not keep task lists in handoffs or anywhere else.
