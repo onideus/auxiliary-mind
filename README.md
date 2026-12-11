@@ -8,13 +8,13 @@ See [docs/upgrading-from-context-library.md](docs/upgrading-from-context-library
 [![Release](https://img.shields.io/github/v/release/onideus/auxiliary-mind)](https://github.com/onideus/auxiliary-mind/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Portable memory for AI assistants that keeps every client in sync: switch tools and pick up exactly where you left off.**
+**A cognitive prosthesis that works alongside your own mind: it carries your decisions, tasks and context from one AI conversation to the next.**
 
-A personal MCP server that provides persistent operational context, task management, knowledge capture, artifact tracking, and semantic search across AI assistant sessions. Model-agnostic, Docker-ready, designed for single-user cognitive infrastructure.
+Auxiliary Mind is a personal, self-hosted MCP server that holds what you are in the middle of. The base deployment keeps session state as handoffs; the database tier adds tasks, permanent notes, generated outputs and keyword search, and the embeddings tier adds search by meaning. Any assistant that can connect over MCP's Streamable HTTP transport can read it back, so a new conversation can continue from where the last one stopped. It extends your memory and does not replace it: it keeps only what you or your assistant write to it, and has no access to a conversation otherwise. Its data lives in files and a database that you run; the optional entity extraction, off by default, sends text to a model endpoint you choose. Model-agnostic, Docker-ready, single-user.
 
 ## What It Does
 
-AI assistants lose all context between conversations. Auxiliary Mind solves this by providing MCP tools that any compatible assistant can use to store and retrieve operational state, track tasks, capture permanent knowledge, and search across accumulated history.
+Every new conversation with an AI assistant starts from nothing, so the thread of what you decided, what is still open, and why is yours to carry and re-explain. Auxiliary Mind carries that thread for you. Through its MCP tools, a connected assistant can pick up where you left off, keep track of tasks, record decisions and lessons as permanent notes, and search what you have accumulated.
 
 The server name is configurable via the `SERVER_NAME` environment variable (default: `auxiliary-mind`). Name it whatever fits your mental model.
 
