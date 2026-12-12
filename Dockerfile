@@ -17,6 +17,16 @@ WORKDIR /app
 
 RUN groupadd --system appgroup && useradd --system --gid appgroup appuser
 
+# Apply Debian's published package updates at build time. The node:22-slim tag
+# is rebuilt on its own schedule, so fixes that are already out for the base OS
+# can be missing from it for weeks, and the image scan fails on any HIGH or
+# CRITICAL finding that has a fix. Upgrading here means an uncached rebuild
+# picks them up. Error-Mode=any makes the build fail if a package source cannot
+# be fetched, instead of silently shipping the base packages unchanged.
+RUN apt-get update -o APT::Update::Error-Mode=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY --chown=appuser:appgroup package.json package-lock.json ./
 
 # Install production deps, then strip npm from the image. The runtime starts

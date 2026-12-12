@@ -393,7 +393,7 @@ The `/sync/*` HTTP endpoints are NOT MCP tools. The iOS Phase 1a client can't pa
 
 **Multi-stage build** (`Dockerfile`):
 1. Builder stage: `node:22-slim`, `npm ci`, `tsc`, extract version to `/tmp/version.txt`.
-2. Production stage: `node:22-slim`, non-root `appuser` (UID 999), `npm ci --omit=dev`, copy `dist/` and migration SQL files. Bakes the `APP_VERSION` build arg into the image env (see Environment Variables for who sets it).
+2. Production stage: `node:22-slim` with Debian package updates applied at build time (`apt-get upgrade`; on an uncached build, published OS fixes do not wait for a new base tag), non-root `appuser` (UID 999), `npm ci --omit=dev`, copy `dist/` and migration SQL files. Bakes the `APP_VERSION` build arg into the image env (see Environment Variables for who sets it).
 
 **Compose stacking** (additive overlays):
 - `docker-compose.yml` — Base: auxiliary-mind container, binds `127.0.0.1:3100`, mounts `./data`.
