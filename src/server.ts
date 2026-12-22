@@ -111,7 +111,8 @@ registerSyncRoutes(app);
 
 // ── MCP transport route (authenticated) ─────────────────────
 // One stateless McpServer per request, built by createMcpServer() in
-// mcp-server.ts.
+// mcp-server.ts. The transport must be per-request too: @hono/mcp >= 0.4
+// throws if a transport without sessionIdGenerator handles a second request.
 
 /**
  * Extract the SSE `data:` payload from a buffered MCP response body so we
