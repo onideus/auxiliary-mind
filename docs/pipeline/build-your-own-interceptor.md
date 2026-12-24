@@ -29,6 +29,9 @@ loop:
     artifact = get_artifact(item.id)     # dependencies, metadata, content
     if not all_dependencies_completed(artifact.dependencies):
       continue  # try again next poll
+    if not content_hash_matches(artifact):
+      flag_mismatch(artifact)            # see section 3, step 4
+      continue
 
     claimed = try_claim(artifact.id)     # claimed row, or nothing (see below)
     if not claimed:
@@ -39,9 +42,11 @@ loop:
   sleep(poll_interval)
 ```
 
-Two contracts matter here.
+Three contracts matter here.
 
-**Claiming is a status transition, not a lock table.** `update_artifact(id, status: "executing")` is the claim. When the call changes the row's status, the tool layer runs the write as a conditional UPDATE: it lands only if the row is still in the caller's expected status (defaulting to the status read at the top of the `update_artifact` call, overridable via `expected_status`). If two `update_artifact` calls both read the artifact while it is `ready` and race to claim, the first UPDATE lands and returns the row; the second gets `STATUS_CONFLICT` with the current server state. The guard does not cover every race, though: if the second call starts after the first has committed, it reads `executing`, the requested status is unchanged, no conditional UPDATE runs, and `expected_status` is not checked, so the write lands and overwrites the first claim's `metadata`. Both callers then get back a row showing their own `claimed_by`. Include a `metadata.claimed_by` identifier on the claim and re-read the artifact with `get_artifact` just before executing; if `claimed_by` is no longer yours, back off. This narrows the window but does not close it, so run one interceptor per artifact type unless you add your own coordination. This matches the executing-state description in [artifact-lifecycle.md](artifact-lifecycle.md).
+**Claiming is a status transition, not a lock table.** `update_artifact(id, status: "executing", expected_status: "ready")` is the claim. The server locks the row and checks `expected_status` against it, so exactly one of any number of claims lands and returns the row; every other one, simultaneous or later, gets `STATUS_CONFLICT` with the current server state. Always send `expected_status: "ready"`: a claim that omits it and starts after another claim has committed reads `executing`, finds nothing to change, and succeeds, overwriting `claimed_by`. Include a `metadata.claimed_by` identifier on the claim so that an operator can see who holds the artifact. This matches the executing-state description in [artifact-lifecycle.md](artifact-lifecycle.md).
+
+**Check every write for an error.** Tool errors arrive as ordinary results: JSON with `error: true`, a `code` and a `message`. Check for `error` after every write and stop when it is set.
 
 **Dependencies are your responsibility to honor.** `list_artifacts` does not filter by dependency status. Read the artifact, look up each dependency's status, skip if any are not `completed`, `superseded`, or explicitly waived. Re-poll — an artifact that isn't ready this cycle might be ready next cycle.
 
@@ -60,7 +65,7 @@ Steps the interceptor performs (not the agent):
 1. **Resolve the target repo.** The interceptor reads `metadata.target_repo` (required), optional `metadata.target_org` (defaults per your interceptor config when absent), `metadata.base_branch` (defaults to `main` or your convention — this is an interceptor-side convention, not a server contract), and `metadata.working_branch` (defaults to a derived name if absent). If `metadata.target_repo` is missing on a `ready` cc-prompt, demote it back to `draft` with a note in metadata explaining why — do not silently guess a target. `metadata.branch_target` is a deprecated legacy alias for `target_repo`; interceptors may fall back to it during the deprecation window, but new artifacts should not use it.
 2. **Clone or worktree.** Fresh working directory per run. Never reuse.
 3. **Create the working branch** from the base branch.
-4. **Verify `content_hash`.** Recompute SHA-256 over the artifact's `content` and compare to `metadata.content_hash`. Auxiliary Mind computes and locks this hash server-side on promotion to a locked status — the interceptor's job is only to verify. If they differ, abort and flag the artifact; it was mutated between poll and execution.
+4. **Verify `content_hash`.** Before the claim, recompute SHA-256 over the `content` of the row you fetched with `get_artifact` and compare it to `metadata.content_hash`. If they match, claim with `expected_status: "ready"` and run the content the claim returns. The claim itself fails with `CONTENT_HASH_MISMATCH` if content and hash disagree. On a mismatch, do not run the artifact. A metadata-only update is refused on a mismatched artifact, so flag it by moving it to `draft` with `expected_status: "ready"` and, in the same call, a note in `metadata` with the old hash; then tell the operator. The operator reviews the content and promotes it again, or retires the artifact with `superseded`. The interceptor must not retire it by itself: a `superseded` dependency counts as satisfied (section 2), so artifacts that depend on it would run.
 5. **Hand the artifact content to the agent** as its prompt.
 6. **Wait for the agent to exit.** If it produces no changes, treat that as an execution failure — see failure handling below.
 7. **Commit the changes** as the pipeline identity, push the branch to the remote.
@@ -144,7 +149,7 @@ Retry with backoff on the API calls that talk to the git host. If the outage exc
 
 ### Two interceptors racing
 
-Usually detected via the claim step (`STATUS_CONFLICT`, or the `claimed_by` re-read), and the loser backs off; section 2 describes the case the claim step can miss. If you find yourself hitting races often, you have too many interceptors — one is usually enough.
+The claim step settles it: with `expected_status: "ready"` on every claim, one interceptor gets the artifact and the others get `STATUS_CONFLICT` and back off. If you find yourself hitting races often, you have too many interceptors — one is usually enough.
 
 ## 8. Pseudocode
 
@@ -168,7 +173,12 @@ while (running) {
     const candidate = await mcp.callTool("get_artifact", { id: item.id });
     if (!(await dependenciesSatisfied(candidate.dependencies))) continue;
 
-    const artifact = await claim(item.id);
+    if (!contentHashMatches(candidate)) {
+      await flagMismatch(candidate);
+      continue;
+    }
+
+    const artifact = await claim(candidate);
     if (!artifact) continue;
 
     try {
@@ -182,24 +192,42 @@ while (running) {
   await sleep(pollInterval);
 }
 
-async function claim(id: string): Promise<Artifact | null> {
-  // The conditional-UPDATE guard in update_artifact catches two claims that
-  // both read "ready": the loser gets STATUS_CONFLICT. It does not catch a
-  // claim that starts after another has committed (the row already reads
-  // "executing", so no status change and no guard) — see section 2. The
-  // re-read below narrows that window; it does not close it.
-  //
-  // Checking only for `code !== "STATUS_CONFLICT"` would silently classify
-  // unrelated errors (validation, transport, unknown codes) as a claim.
+// Tool errors arrive as JSON with `error: true`, so check for it on every
+// write. Checking only for one code would let an unrelated error
+// (validation, database) pass as a success.
+async function claim(candidate: Artifact): Promise<Artifact | null> {
+  // expected_status is checked against the locked row: one claim lands, every
+  // other claim gets STATUS_CONFLICT.
   const result = await mcp.callTool("update_artifact", {
-    id,
+    id: candidate.id,
     status: "executing",
     expected_status: "ready",
     metadata: { claimed_by: interceptorId, claimed_at: nowIso() },
   });
-  if (result.status !== "executing") return null;
-  const current = await mcp.callTool("get_artifact", { id });
-  return current.metadata?.claimed_by === interceptorId ? current : null;
+  if (result.error) {
+    if (result.code === "CONTENT_HASH_MISMATCH") await flagMismatch(candidate);
+    return null;
+  }
+  return result;
+}
+
+function contentHashMatches(artifact: Artifact): boolean {
+  return sha256Hex(artifact.content) === artifact.metadata.content_hash;
+}
+
+// Back to draft for a new review. Never `superseded`: that would count as a
+// satisfied dependency for other artifacts.
+async function flagMismatch(artifact: Artifact) {
+  const result = await mcp.callTool("update_artifact", {
+    id: artifact.id,
+    status: "draft",
+    expected_status: "ready",
+    metadata: {
+      flagged_reason: "content_hash mismatch",
+      mismatched_content_hash: artifact.metadata.content_hash,
+    },
+  });
+  await notifyOperatorOfMismatch(artifact, result);
 }
 
 async function runPipeline(artifact: Artifact) {
@@ -209,8 +237,6 @@ async function runPipeline(artifact: Artifact) {
   const targetOrg = artifact.metadata.target_org ?? defaultOrg;
   const baseBranch = artifact.metadata.base_branch ?? "main";
   const workingBranch = artifact.metadata.working_branch ?? deriveBranchName(artifact);
-
-  verifyContentHash(artifact);
 
   const workdir = await cloneFresh(target, baseBranch, workingBranch);
   await runAgent(workdir, artifact.content);           // executor contract
@@ -238,9 +264,10 @@ async function complete(
   artifact: Artifact,
   outcome: { pr: Pr; ci: CiResult; review: ReviewResult; mergeType: string }
 ) {
-  await mcp.callTool("update_artifact", {
+  const result = await mcp.callTool("update_artifact", {
     id: artifact.id,
     status: "completed",
+    expected_status: "executing",
     metadata: {
       pr_url: outcome.pr.url,
       merged: true,
@@ -252,6 +279,12 @@ async function complete(
       completed_at: nowIso(),
     },
   });
+  // Stop before the digest note: it would record a completion that the
+  // artifact does not show. The PR is already merged, so do not re-run.
+  if (result.error) {
+    await notifyOperatorOfError(artifact, result);
+    return;
+  }
 
   await mcp.callTool("create_note", {
     title: `Pipeline completion: ${artifact.title}`,

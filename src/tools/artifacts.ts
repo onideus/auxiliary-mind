@@ -1,37 +1,19 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTool } from "./tool-aliases.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
+import {
+  LOCKED_STATUSES,
+  artifactConflictCode,
+  computeContentHash,
+  insertArtifactInTx,
+  normaliseArtifactType,
+  updateArtifactInTx,
+} from "../artifacts/store.js";
+import type { ArtifactPatch, ArtifactRow, ArtifactWriteConflict } from "../artifacts/store.js";
 import { indexArtifact } from "../embeddings/indexer.js";
 import { applyEdits } from "./note-edits.js";
-
-// ── Types ────────────────────────────────────────────────────────
-
-interface ArtifactRow {
-  id: string;
-  title: string;
-  artifact_type: string;
-  content: string | null;
-  pointer: Record<string, unknown> | null;
-  status: string;
-  scope: string;
-  tags: string[];
-  dependencies: string[];
-  execution_order: number | null;
-  related_task_ids: string[];
-  metadata: Record<string, unknown>;
-  created_at: string;
-  updated_at: string;
-}
-
-function computeContentHash(content: string): string {
-  return createHash("sha256").update(content).digest("hex");
-}
-
-// Statuses where content is immutable — mutations are rejected.
-const LOCKED_STATUSES = new Set(["ready", "executing", "completed"]);
 
 function formatArtifact(row: ArtifactRow) {
   return {
@@ -76,20 +58,47 @@ function errorResponse(message: string, code: string) {
   return jsonResponse({ error: true, message, code });
 }
 
-// Allowed status transitions — graph check against the DB CHECK constraint.
-// Any state may move to 'superseded' (tombstone-style retirement).
-const STATUS_TRANSITIONS: Record<string, string[]> = {
-  draft: ["ready", "superseded"],
-  ready: ["executing", "draft", "superseded"],
-  executing: ["completed", "ready", "superseded"],
-  completed: ["superseded"],
-  superseded: [],
-};
-
-function isValidStatusTransition(from: string, to: string): boolean {
-  if (from === to) return true;
-  const allowed = STATUS_TRANSITIONS[from];
-  return Boolean(allowed && allowed.includes(to));
+/**
+ * Turn a refused store write into the tool's error reply. `expectedStatus` is
+ * the status the write was checked against.
+ */
+function writeConflictResponse(
+  conflict: ArtifactWriteConflict,
+  id: string,
+  patch: ArtifactPatch = {},
+  expectedStatus?: string
+) {
+  const code = artifactConflictCode(conflict);
+  switch (conflict.kind) {
+    case "not_found":
+      return errorResponse(`Artifact not found: ${id}`, code);
+    case "status_conflict":
+      return jsonResponse({
+        error: true,
+        code,
+        message: `Expected status ${expectedStatus}; current status is ${conflict.current.status}.`,
+        current: formatArtifact(conflict.current),
+      });
+    case "invalid_status_transition":
+      return errorResponse(
+        `Invalid status transition: ${conflict.current.status} → ${patch.status}`,
+        code
+      );
+    case "cannot_modify_locked_artifact":
+      return errorResponse(
+        `Cannot modify content of a locked artifact (status: ${conflict.current.status})`,
+        code
+      );
+    case "content_hash_mismatch":
+      return errorResponse(
+        `Stored content_hash does not match this ${conflict.current.status} artifact's content. Nothing was written. Move a ready artifact to draft to review it and promote it again (an executing one: to ready first), or set it to superseded.`,
+        code
+      );
+    case "stale_base":
+      return errorResponse(`Artifact ${id} was modified after the given base_updated_at.`, code);
+    case "validation":
+      return errorResponse(conflict.message, code);
+  }
 }
 
 // Basic RFC-4122 UUID shape check. Postgres will reject anything else when
@@ -167,21 +176,21 @@ const LIST_ARTIFACTS_DESC = `List artifacts by filter, without content or metada
 
 Returns: artifacts [{id, title, artifact_type, status, scope, tags, execution_order, timestamps}], total_count, limit, offset, next_step.`;
 
-const UPDATE_ARTIFACT_DESC = `Change fields of an artifact; omitted fields are kept. tags, dependencies and related_task_ids replace the whole list; metadata merges top-level keys.
+const UPDATE_ARTIFACT_DESC = `Change fields of an artifact; omitted fields are kept. List fields replace the whole list; metadata merges top-level keys.
 
-Enforced transitions (else INVALID_STATUS_TRANSITION): draft → ready; ready → executing | draft; executing → completed | ready; and any status → superseded. Content of a ready, executing or completed artifact is locked (CANNOT_MODIFY_LOCKED_ARTIFACT): move it to draft in a separate call first.
+Transitions (else INVALID_STATUS_TRANSITION): draft → ready; ready → executing | draft; executing → completed | ready; any → superseded. Content is locked while ready, executing or completed (CANNOT_MODIFY_LOCKED_ARTIFACT): move ready to draft first; else supersede it and store a new artifact.
 
-A status change lands only if the status is still expected_status (default: as read at the call's start), else STATUS_CONFLICT with current. Without a status change expected_status is not checked.
+expected_status, when given, is always checked; a status change without it expects the status read at the call's start (else STATUS_CONFLICT with current). CONTENT_HASH_MISMATCH: content differs from content_hash; move ready to draft, or supersede.
 
-cc-prompts: set metadata.target_repo before or when promoting to ready, or the interceptor demotes it to draft. content_hash is server-computed (a supplied one is stripped); branch_target is deprecated.
+cc-prompts: set metadata.target_repo before or when promoting to ready, or the interceptor demotes it to draft. content_hash is server-computed; branch_target is deprecated.
 
 execution_order is unique per artifact_type (EXECUTION_ORDER_CONFLICT); dependencies must exist (VALIDATION_ERROR); content or pointer must remain. Returns the artifact.`;
 
-const PATCH_ARTIFACT_DESC = `Replace exact text inside an artifact's content without resending it (other fields: update_artifact). Call get_artifact first, copy each old_str exactly, and pass metadata.content_hash as expected_content_hash.
+const PATCH_ARTIFACT_DESC = `Replace exact text inside an artifact's content without resending it (other fields: update_artifact). Call get_artifact first, copy each old_str exactly, pass metadata.content_hash as expected_content_hash.
 
 Edits apply in order, each to the previous result; all apply or none do. old_str must occur exactly once unless replace_all is true. content_hash is recomputed.
 
-Errors (nothing written): NOT_FOUND; CANNOT_MODIFY_LOCKED_ARTIFACT (ready, executing, completed: move to draft first); VALIDATION_ERROR (no inline content, or empty result); VERSION_CONFLICT (stale hash, checked first; gives current_content_hash); NO_MATCH / AMBIGUOUS_MATCH with edit_index, match_count.
+Errors (nothing written): NOT_FOUND; CANNOT_MODIFY_LOCKED_ARTIFACT (ready: move to draft first; executing, completed: locked); VALIDATION_ERROR (no inline content, or empty result); VERSION_CONFLICT (stale hash, checked first; gives current_content_hash); NO_MATCH / AMBIGUOUS_MATCH with edit_index, match_count.
 
 Returns, without content: id, title, status, changed, content_hash, previous_content_hash, replacements, content_length, updated_at.`;
 
@@ -256,48 +265,24 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         }
       }
 
-      const normalizedType = args.artifact_type.trim().toLowerCase();
-      const status = args.status ?? "draft";
-
-      const callerMeta: Record<string, unknown> = { ...(args.metadata ?? {}) };
-      // content_hash is the single source of truth for artifact content identity
-      // and must be tamper-resistant: only the server computes it, from the actual
-      // stored content. Drop any caller-supplied value unconditionally so a pointer-
-      // only store (no content to hash) cannot smuggle in a forged hash, then
-      // recompute below when real content is present.
-      delete callerMeta.content_hash;
-      const finalMetadata: Record<string, unknown> = callerMeta;
-      if (hasContent) {
-        finalMetadata.content_hash = computeContentHash(args.content!);
-      }
-
       try {
-        const row = await withTransaction(async (client) => {
-          const result = await client.query<ArtifactRow>(
-            `INSERT INTO artifacts (
-               title, artifact_type, content, pointer, status, scope,
-               tags, dependencies, execution_order, related_task_ids, metadata
-             )
-             VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8::uuid[], $9, $10::uuid[], $11::jsonb)
-             RETURNING *`,
-            [
-              args.title,
-              normalizedType,
-              args.content ?? null,
-              args.pointer ? JSON.stringify(args.pointer) : null,
-              status,
-              args.scope,
-              args.tags ?? [],
-              args.dependencies ?? [],
-              args.execution_order ?? null,
-              args.related_task_ids ?? [],
-              JSON.stringify(finalMetadata),
-            ]
-          );
-          const inserted = result.rows[0];
-          await appendChange(client, "artifact", inserted.id, "insert");
-          return inserted;
-        });
+        const result = await withTransaction((client) =>
+          insertArtifactInTx(client, {
+            title: args.title,
+            artifact_type: args.artifact_type,
+            content: args.content,
+            pointer: args.pointer,
+            status: args.status,
+            scope: args.scope,
+            tags: args.tags,
+            dependencies: args.dependencies,
+            execution_order: args.execution_order,
+            related_task_ids: args.related_task_ids,
+            metadata: args.metadata,
+          })
+        );
+        if (!result.ok) return writeConflictResponse(result.conflict, "");
+        const { row } = result.value;
         indexArtifact(row.id, {
           title: row.title,
           content: row.content,
@@ -319,7 +304,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       } catch (err) {
         if (isExecutionOrderConflict(err)) {
           return errorResponse(
-            `execution_order ${args.execution_order} is already used for artifact_type '${normalizedType}'`,
+            `execution_order ${args.execution_order} is already used for artifact_type '${normaliseArtifactType(args.artifact_type)}'`,
             "EXECUTION_ORDER_CONFLICT"
           );
         }
@@ -514,7 +499,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       related_task_ids: z.array(z.string()).optional().describe("Related task UUIDs; replaces the whole list."),
       metadata: z.record(z.string(), z.unknown()).optional().describe("Keys to merge into metadata (each replaces its value). cc-prompts need target_repo. content_hash is stripped."),
       expected_status: statusEnum.optional().describe(
-        "Status you expect the artifact to have; checked only when this call changes status (STATUS_CONFLICT)."
+        "Status you expect the artifact to have; checked whenever given (STATUS_CONFLICT, nothing written)."
       ),
     },
     async (args) => {
@@ -532,32 +517,9 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         return errorResponse((err as Error).message, "DB_ERROR");
       }
 
-      if (args.status !== undefined && !isValidStatusTransition(current.status, args.status)) {
-        return errorResponse(
-          `Invalid status transition: ${current.status} → ${args.status}`,
-          "INVALID_STATUS_TRANSITION"
-        );
-      }
-
-      if (args.content !== undefined && LOCKED_STATUSES.has(current.status)) {
-        return errorResponse(
-          `Cannot modify content of a locked artifact (status: ${current.status})`,
-          "CANNOT_MODIFY_LOCKED_ARTIFACT"
-        );
-      }
-
-      // Ensure post-update we still have content or pointer.
-      const nextContent =
-        args.content !== undefined ? args.content : current.content;
-      const nextPointer =
-        args.pointer !== undefined ? args.pointer : current.pointer;
-      const hasContent = typeof nextContent === "string" && nextContent.trim().length > 0;
-      const hasPointer = nextPointer && typeof nextPointer === "object";
-      if (!hasContent && !hasPointer) {
-        return errorResponse(
-          "Artifact must retain either 'content' or 'pointer' after update",
-          "VALIDATION_ERROR"
-        );
+      const { id, expected_status, ...patch } = args;
+      if (Object.values(patch).every((value) => value === undefined)) {
+        return errorResponse("No updates provided", "VALIDATION_ERROR");
       }
 
       if (args.dependencies !== undefined && args.dependencies.length > 0) {
@@ -584,140 +546,21 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         }
       }
 
-      const normalizedType = args.artifact_type !== undefined
-        ? args.artifact_type.trim().toLowerCase()
-        : undefined;
+      // A status change without expected_status is held to the status read
+      // above. The store reads the row again under a lock, so without this a
+      // second claim that waited for the first would see `executing`, find no
+      // status change, and overwrite the first claim.
+      const expectedStatus =
+        expected_status ?? (args.status !== undefined ? current.status : undefined);
 
       try {
-        const sets: string[] = [];
-        const params: unknown[] = [];
-        let paramIdx = 1;
-
-        if (args.title !== undefined) {
-          sets.push(`title = $${paramIdx++}`);
-          params.push(args.title);
+        const result = await withTransaction((client) =>
+          updateArtifactInTx(client, id, patch, { expectedStatus })
+        );
+        if (!result.ok) {
+          return writeConflictResponse(result.conflict, id, patch, expectedStatus);
         }
-        if (normalizedType !== undefined) {
-          sets.push(`artifact_type = $${paramIdx++}`);
-          params.push(normalizedType);
-        }
-        if (args.content !== undefined) {
-          sets.push(`content = $${paramIdx++}`);
-          params.push(args.content);
-        }
-        if (args.pointer !== undefined) {
-          sets.push(`pointer = $${paramIdx++}::jsonb`);
-          params.push(args.pointer ? JSON.stringify(args.pointer) : null);
-        }
-        if (args.status !== undefined) {
-          sets.push(`status = $${paramIdx++}`);
-          params.push(args.status);
-        }
-        if (args.scope !== undefined) {
-          sets.push(`scope = $${paramIdx++}`);
-          params.push(args.scope);
-        }
-        if (args.tags !== undefined) {
-          sets.push(`tags = $${paramIdx++}`);
-          params.push(args.tags);
-        }
-        if (args.dependencies !== undefined) {
-          sets.push(`dependencies = $${paramIdx++}::uuid[]`);
-          params.push(args.dependencies);
-        }
-        if (args.execution_order !== undefined) {
-          sets.push(`execution_order = $${paramIdx++}`);
-          params.push(args.execution_order);
-        }
-        if (args.related_task_ids !== undefined) {
-          sets.push(`related_task_ids = $${paramIdx++}::uuid[]`);
-          params.push(args.related_task_ids);
-        }
-
-        // No user-supplied updates — short-circuit before the auto content_hash
-        // recompute below, which would otherwise always touch metadata when the
-        // artifact has content and mask the "no updates" case.
-        if (sets.length === 0 && args.metadata === undefined) {
-          return errorResponse("No updates provided", "VALIDATION_ERROR");
-        }
-
-        // content_hash lifecycle: one rule — if the artifact has content, it
-        // has a hash. The hash is always server-computed from the effective
-        // post-update content (new content if provided, existing row content
-        // otherwise). Any caller-supplied content_hash is stripped first.
-        // When content is cleared (to a pointer-only artifact), the hash is
-        // removed from metadata so it can't outlive the content it described.
-        const callerMeta = args.metadata !== undefined
-          ? (() => {
-              const { content_hash: _stripped, ...rest } =
-                args.metadata as Record<string, unknown>;
-              return rest;
-            })()
-          : undefined;
-
-        const effectiveContent =
-          args.content !== undefined ? args.content : current.content;
-        const hasEffectiveContent =
-          typeof effectiveContent === "string" &&
-          effectiveContent.trim().length > 0;
-
-        if (hasEffectiveContent) {
-          const merged = {
-            ...(callerMeta ?? {}),
-            content_hash: computeContentHash(effectiveContent),
-          };
-          sets.push(`metadata = metadata || $${paramIdx++}::jsonb`);
-          params.push(JSON.stringify(merged));
-        } else if (callerMeta !== undefined || args.content !== undefined) {
-          // No effective content post-update: strip any stale content_hash
-          // before merging caller metadata. Stripping is a no-op if the key
-          // isn't present, so it's safe even when no hash existed.
-          sets.push(`metadata = (metadata - 'content_hash') || $${paramIdx++}::jsonb`);
-          params.push(JSON.stringify(callerMeta ?? {}));
-        }
-
-        // Conditional-UPDATE guard (item 3 from the June 10 review): when this
-        // update mutates status, gate the write on the row still being in the
-        // caller's expected status (defaults to whatever we just read). A
-        // concurrent transition means the caller's premise is wrong and we
-        // return STATUS_CONFLICT with the current server state, letting the
-        // caller reconcile instead of silently reverting the other writer.
-        const statusWillChange = args.status !== undefined && args.status !== current.status;
-        const expectedStatus = args.expected_status ?? current.status;
-        const idParamPos = paramIdx;
-        const conditionalClause = statusWillChange
-          ? ` AND status = $${paramIdx + 1}`
-          : "";
-        const finalParams = statusWillChange
-          ? [...params, args.id, expectedStatus]
-          : [...params, args.id];
-
-        const row = await withTransaction(async (client) => {
-          const upd = await client.query<ArtifactRow>(
-            `UPDATE artifacts SET ${sets.join(", ")} WHERE id = $${idParamPos}${conditionalClause} RETURNING *`,
-            finalParams
-          );
-          if (upd.rows.length === 0) return null;
-          await appendChange(client, "artifact", args.id, "update");
-          return upd.rows[0];
-        });
-
-        if (row === null) {
-          // Conditional lost — re-read so the caller sees whichever transition won.
-          const currentRes = await query<ArtifactRow>(
-            "SELECT * FROM artifacts WHERE id = $1",
-            [args.id]
-          );
-          if (currentRes.rows.length === 0) {
-            return errorResponse(`Artifact not found: ${args.id}`, "NOT_FOUND");
-          }
-          return jsonResponse({
-            error: true,
-            code: "STATUS_CONFLICT",
-            message: `Artifact status is no longer ${expectedStatus}; current status is ${currentRes.rows[0].status}`,
-            current: formatArtifact(currentRes.rows[0]),
-          });
-        }
+        const { row } = result.value;
 
         const contentChanged =
           args.title !== undefined ||
@@ -741,7 +584,10 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         return jsonResponse(formatArtifact(row));
       } catch (err) {
         if (isExecutionOrderConflict(err)) {
-          const effectiveType = normalizedType ?? current.artifact_type;
+          const effectiveType =
+            args.artifact_type !== undefined
+              ? normaliseArtifactType(args.artifact_type)
+              : current.artifact_type;
           const effectiveOrder =
             args.execution_order !== undefined
               ? args.execution_order

@@ -29,6 +29,9 @@ import type { Client as PgClient } from "pg";
  *   - delete-time chain splice results (`relinked`)
  *   - pending_embeddings enqueue on the push path
  *
+ * and the artifact write rules shared with the MCP tools
+ * (src/artifacts/store.ts).
+ *
  * Requires a running PostgreSQL instance. Skips gracefully otherwise.
  */
 
@@ -1739,6 +1742,223 @@ describe.skipIf(!pgAvailable)("Sync foundation", () => {
         const again = await pushOne(artifactUpdate(id, { title: "from the old base" }, { base_updated_at: base }));
         expect(again.status).toBe("conflict");
         expect(again.conflict!.reason).toBe("STALE_BASE");
+      });
+    });
+
+    describe("artifact write rules", () => {
+      const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+      const LOCKED = ["ready", "executing", "completed"] as const;
+
+      function artifactOp(
+        op: "insert" | "update" | "delete",
+        id: string,
+        payload?: Record<string, unknown>,
+        precondition?: Record<string, unknown>
+      ) {
+        return {
+          op_uuid: randomUUID(),
+          entity_type: "artifact" as const,
+          entity_id: id,
+          op,
+          ...(payload ? { payload } : {}),
+          ...(precondition ? { precondition } : {}),
+        };
+      }
+
+      async function insertArtifact(payload: Record<string, unknown> = {}) {
+        const id = randomUUID();
+        const result = await pushOne(
+          artifactOp("insert", id, {
+            title: "Project-alpha report",
+            artifact_type: "research",
+            content: "Approved text.",
+            ...payload,
+          })
+        );
+        expect(result.status).toBe("applied");
+        return { id, snapshot: result.snapshot };
+      }
+
+      async function artifactRow(id: string) {
+        return withPg(async (c) => {
+          const res = await c.query("SELECT * FROM artifacts WHERE id = $1", [id]);
+          return res.rows[0] as Record<string, any> | undefined;
+        });
+      }
+
+      function expectConflict(result: PushResult, reason: string, id: string) {
+        expect(result.status).toBe("conflict");
+        expect(result.conflict!.reason).toBe(reason);
+        expect(result.conflict!.current.id).toBe(id);
+      }
+
+      for (const status of LOCKED) {
+        it(`refuses a content edit on a ${status} artifact while a neighbouring op applies`, async () => {
+          const { id } = await insertArtifact({ status });
+          const { id: neighbour } = await insertArtifact();
+          const before = await artifactRow(id);
+          const edit = artifactOp("update", id, { content: "Altered text." });
+          const res = await syncPost("/sync/push", {
+            ops: [edit, artifactOp("update", neighbour, { title: "Neighbour renamed" })],
+          });
+          const { results } = (await res.json()) as { results: PushResult[] };
+
+          expectConflict(results[0], "CANNOT_MODIFY_LOCKED_ARTIFACT", id);
+          expect(results[0].conflict!.current.status).toBe(status);
+          expect(await artifactRow(id)).toEqual(before);
+          expect(await opLogRows(edit.op_uuid)).toHaveLength(0);
+          expect(results[1].status).toBe("applied");
+          expect((await artifactRow(neighbour))!.title).toBe("Neighbour renamed");
+        });
+
+        it(`refuses to delete a ${status} artifact`, async () => {
+          const { id } = await insertArtifact({ status });
+          const cursor = await maxSeqDb();
+          const result = await pushOne(artifactOp("delete", id));
+          expectConflict(result, "CANNOT_MODIFY_LOCKED_ARTIFACT", id);
+          expect(await artifactRow(id)).toBeDefined();
+          expect(await changesFor("artifact", id, cursor)).toHaveLength(0);
+        });
+      }
+
+      it("refuses a content edit that also moves the artifact to draft", async () => {
+        const { id } = await insertArtifact({ status: "ready" });
+        const result = await pushOne(
+          artifactOp("update", id, { status: "draft", content: "Altered text." })
+        );
+        expectConflict(result, "CANNOT_MODIFY_LOCKED_ARTIFACT", id);
+        expect((await artifactRow(id))!.status).toBe("ready");
+      });
+
+      for (const status of ["draft", "superseded"] as const) {
+        it(`deletes a ${status} artifact`, async () => {
+          const { id } = await insertArtifact({ status });
+          expect((await pushOne(artifactOp("delete", id))).status).toBe("applied");
+          expect(await artifactRow(id)).toBeUndefined();
+        });
+      }
+
+      it("deleting a missing artifact applies and logs the tombstone", async () => {
+        const id = randomUUID();
+        const cursor = await maxSeqDb();
+        const result = await pushOne(artifactOp("delete", id));
+        expect(result.status).toBe("applied");
+        expect(await changesFor("artifact", id, cursor)).toEqual([{ seq: result.seq, op: "delete" }]);
+      });
+
+      it("refuses an invalid transition with the current row", async () => {
+        const { id } = await insertArtifact();
+        const result = await pushOne(artifactOp("update", id, { status: "completed" }));
+        expectConflict(result, "INVALID_STATUS_TRANSITION", id);
+        expect(result.conflict!.current.status).toBe("draft");
+        expect((await artifactRow(id))!.status).toBe("draft");
+      });
+
+      it("applies a valid transition with a matching expected_status", async () => {
+        const { id } = await insertArtifact();
+        const result = await pushOne(
+          artifactOp("update", id, { status: "ready" }, { expected_status: "draft" })
+        );
+        expect(result.status).toBe("applied");
+        expect(result.snapshot.status).toBe("ready");
+      });
+
+      it("an insert with content stores its hash, and /sync/content serves the text", async () => {
+        const content = "Pushed insert text for the content lookup.";
+        const { snapshot } = await insertArtifact({ content });
+        expect(snapshot.metadata.content_hash).toBe(sha256(content));
+        const res = await syncGet(`/sync/content/${sha256(content)}`);
+        expect(res.status).toBe(200);
+        expect((await res.json()).content).toBe(content);
+      });
+
+      it("a content edit on a draft replaces the hash, and the old one is no longer served", async () => {
+        const before = "Pushed draft text before the edit.";
+        const after = "Pushed draft text after the edit.";
+        const { id } = await insertArtifact({ content: before });
+        const result = await pushOne(artifactOp("update", id, { content: after }));
+        expect(result.snapshot.metadata.content_hash).toBe(sha256(after));
+        expect((await syncGet(`/sync/content/${sha256(after)}`)).status).toBe(200);
+        expect((await syncGet(`/sync/content/${sha256(before)}`)).status).toBe(404);
+      });
+
+      it("normalises artifact_type on insert", async () => {
+        const { snapshot } = await insertArtifact({ artifact_type: "  CC-Prompt " });
+        expect(snapshot.artifact_type).toBe("cc-prompt");
+      });
+
+      it("normalises artifact_type on update", async () => {
+        const { id } = await insertArtifact();
+        const result = await pushOne(artifactOp("update", id, { artifact_type: "  Template " }));
+        expect(result.snapshot.artifact_type).toBe("template");
+      });
+
+      it("a blank artifact_type on insert is a per-op error", async () => {
+        const id = randomUUID();
+        const op = artifactOp("insert", id, { title: "Never created", artifact_type: "  " });
+        const result = await pushOne(op);
+        expect(result.status).toBe("error");
+        expect(result.error).toContain("VALIDATION_ERROR");
+        expect(await artifactRow(id)).toBeUndefined();
+        expect(await opLogRows(op.op_uuid)).toHaveLength(0);
+      });
+
+      it("a blank artifact_type on update is a per-op error", async () => {
+        const { id } = await insertArtifact();
+        const result = await pushOne(artifactOp("update", id, { artifact_type: "  " }));
+        expect(result.status).toBe("error");
+        expect(result.error).toContain("VALIDATION_ERROR");
+        expect((await artifactRow(id))!.artifact_type).toBe("research");
+      });
+
+      it("clearing the only content of a draft is a per-op error", async () => {
+        const { id } = await insertArtifact();
+        const result = await pushOne(artifactOp("update", id, { content: null }));
+        expect(result.status).toBe("error");
+        expect(result.error).toContain("VALIDATION_ERROR");
+        expect((await artifactRow(id))!.content).toBe("Approved text.");
+      });
+
+      it("a title-only update applies to an artifact that never had content", async () => {
+        const { id } = await insertArtifact({ content: undefined });
+        const result = await pushOne(artifactOp("update", id, { title: "Renamed" }));
+        expect(result.status).toBe("applied");
+        expect(result.snapshot).toMatchObject({ title: "Renamed", content: null, metadata: {} });
+      });
+
+      describe("a ready artifact whose content does not match its hash", () => {
+        async function insertMismatched() {
+          const { id } = await insertArtifact({ status: "ready" });
+          await withPg((c) =>
+            c.query("UPDATE artifacts SET content = 'Altered text.' WHERE id = $1", [id])
+          );
+          return id;
+        }
+
+        it("refuses a title edit with CONTENT_HASH_MISMATCH and the current row", async () => {
+          const id = await insertMismatched();
+          const before = await artifactRow(id);
+          const result = await pushOne(artifactOp("update", id, { title: "must not apply" }));
+          expectConflict(result, "CONTENT_HASH_MISMATCH", id);
+          expect(await artifactRow(id)).toEqual(before);
+        });
+
+        it("can be superseded", async () => {
+          const id = await insertMismatched();
+          const result = await pushOne(artifactOp("update", id, { status: "superseded" }));
+          expect(result.status).toBe("applied");
+          expect(result.snapshot.status).toBe("superseded");
+          expect(result.snapshot.metadata.content_hash).toBe(sha256("Approved text."));
+        });
+      });
+
+      it("an update with an empty payload returns the current row and logs no change", async () => {
+        const { id } = await insertArtifact();
+        const cursor = await maxSeqDb();
+        const result = await pushOne(artifactOp("update", id, {}));
+        expect(result.status).toBe("applied");
+        expect(result.snapshot.id).toBe(id);
+        expect(await changesFor("artifact", id, cursor)).toHaveLength(0);
       });
     });
 

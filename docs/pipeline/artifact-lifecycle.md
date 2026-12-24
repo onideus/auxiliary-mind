@@ -43,11 +43,11 @@ The interceptor's polling query is `list_artifacts({artifact_type: "cc-prompt", 
 
 `executing` doubles as a **claim marker**. The interceptor claims work by transitioning `ready → executing`; a second interceptor that queries `status: "ready"` afterward will not see the artifact in its result set.
 
-Race handling is enforced at the tool layer via conditional UPDATE. When two interceptors both read the artifact while it is `ready` and both call `update_artifact(status: "executing")`, `update_artifact` gates the write on the row still being in the caller's expected status (defaulting to the status read at the top of the call, or an explicit `expected_status` argument). The first UPDATE lands and returns the row; the second sees the row is no longer `ready` and returns `STATUS_CONFLICT` with the current server state. The loser then re-polls and picks up a different artifact.
+Races are settled by a row lock. `update_artifact` locks the row, then checks its status against `expected_status`; without `expected_status`, a call that sets a status is checked against the status read at the start of the call. When two interceptors both read the artifact while it is `ready` and both call `update_artifact(status: "executing")`, the first claim lands and returns the row; the second waits for the lock, finds the row is no longer `ready`, and returns `STATUS_CONFLICT` with the current server state. The loser then re-polls and picks up a different artifact.
 
-The guard only runs when the call changes the row's status. A claim that starts after another claim has committed reads `executing`, so the requested status is unchanged, no conditional UPDATE runs, `expected_status` is not checked, and the write lands, overwriting the first claim's metadata.
+`expected_status` is checked whenever it is given, whether or not the call changes the status. A claim with `expected_status: "ready"` that starts after another claim has committed therefore gets `STATUS_CONFLICT` too, and the first claim's metadata is kept.
 
-Both callers then get back a row showing their own `claimed_by`. Set `metadata.claimed_by` (which interceptor holds the claim, when it started) on the claim update and re-read the artifact with `get_artifact` just before executing; back off if `claimed_by` is no longer yours. That narrows the window but does not close it, so one interceptor per artifact type is the safe configuration. See the claim pseudocode in [build-your-own-interceptor.md](build-your-own-interceptor.md).
+**Always send `expected_status: "ready"` on a claim.** A claim that omits it and starts after another claim has committed reads `executing`, asks for `executing`, and succeeds, overwriting `claimed_by`. Set `metadata.claimed_by` (which interceptor holds the claim, and when it started) on the claim update so that an operator can see who holds the artifact. See the claim pseudocode in [build-your-own-interceptor.md](build-your-own-interceptor.md).
 
 An `executing` artifact is a **claim**, not a proof of progress. If the executor crashes, the artifact stays `executing` until manual recovery. See the failure handling section in [build-your-own-interceptor.md](build-your-own-interceptor.md).
 
@@ -107,11 +107,56 @@ Pointer shape is intentionally free-form (`{type: "git", repo, branch, path}`, `
 
 ## Immutable content on locked statuses
 
-Once an artifact transitions to `ready`, `executing`, or `completed`, its content is treated as immutable — the `content_hash` (SHA-256, stored in `metadata`) is set from the actual stored content and cannot be overridden by the caller. Any caller-supplied `content_hash` is stripped before merge on both `create_artifact` and `update_artifact`. The interceptor uses this hash to verify that the artifact it read on poll is the same artifact it is executing. Reverting to `draft` keeps the hash.
+Once an artifact is `ready`, `executing`, or `completed`, its content is immutable. Any write that includes `content` is refused with `CANNOT_MODIFY_LOCKED_ARTIFACT`, even when the same write also moves the artifact to `draft`, and `/sync/push` also refuses to delete it. Title, tags, scope, pointer, `execution_order` and `metadata` stay editable. The rules are the same for the MCP tools and `/sync/push`.
+
+The `content_hash` (SHA-256, stored in `metadata`) is computed by the server from the stored content. Any caller-supplied `content_hash` is stripped before merge on both `create_artifact` and `update_artifact`. While an artifact is locked, the server checks the stored hash on every update instead of recomputing it. If hash and content disagree, the update is refused with `CONTENT_HASH_MISMATCH` and nothing is written, so an artifact whose content is not what was approved cannot be claimed. Three moves still work:
+
+| Move | Stored hash |
+|---|---|
+| `ready` → `draft` | Recomputed from the current content, for a new review and promotion |
+| `executing` → `ready` | Kept. The artifact still cannot be claimed, but it can now move to `draft` |
+| any status → `superseded` | Kept. This retires the artifact |
+
+Reverting a matching artifact to `draft` keeps its hash. In `draft`, every update recomputes the hash; it is removed when no content is left.
 
 Content edits while an artifact is in `draft` can use `edit_artifact` (exact-match replacements, no full-content resend) instead of `update_artifact`; it recomputes `content_hash` the same way, and the locked-status policy above is unchanged — `edit_artifact` rejects `ready`, `executing`, and `completed` artifacts too.
 
 If a locked artifact needs to change, the correct move is to store a new artifact (typically with `metadata.supersedes` pointing at the old one) and `update_artifact` the old one to `superseded`. This preserves the audit trail — the interceptor can always trust that what it ran matches what was captured.
+
+### Upgrading
+
+This read-only query lists the locked artifacts whose stored hash does not match their content. A locked artifact with no stored hash is not listed: it gets one on its next update.
+
+```sql
+SELECT id, title, status
+FROM artifacts
+WHERE status IN ('ready', 'executing', 'completed')
+  AND content ~ '\S'
+  AND jsonb_typeof(metadata->'content_hash') = 'string'
+  AND metadata->>'content_hash' <> encode(sha256(convert_to(content, 'UTF8')), 'hex');
+```
+
+**Why such rows exist.** Before this version, `/sync/push` could change the content of a locked artifact without updating the hash, and the next `update_artifact` call recomputed it.
+
+**What a listed row does after the upgrade.** It refuses every update with `CONTENT_HASH_MISMATCH`, except three moves: `ready` to `draft`, `executing` to `ready`, and any status to `superseded`. So a `ready` one cannot be claimed and an `executing` one cannot be completed.
+
+**Before upgrading.** Let `executing` artifacts finish. For each listed row whose current content is the content you want, make any `update_artifact` call on it (a metadata key is enough); the old version recomputes the hash.
+
+**After upgrading.**
+
+- Move a `ready` row to `draft`, review it, and promote it again.
+- Move an `executing` row to `ready` first, then to `draft`.
+- Set any row to `superseded` to retire it. Artifacts that depend on it then count it as satisfied and can run, so check its dependents first.
+- To keep a `completed` row editable, or to let an `executing` one complete, correct its hash directly once you have checked the content:
+
+```sql
+UPDATE artifacts
+SET metadata = jsonb_set(metadata, '{content_hash}',
+      to_jsonb(encode(sha256(convert_to(content, 'UTF8')), 'hex')))
+WHERE id = '<artifact id>';
+```
+
+This statement writes no change-log row, so sync clients see the new hash at the row's next change. It does move `updated_at`, so a client's next push for that row with `base_updated_at` gets `STALE_BASE` once.
 
 ## Pipeline metadata contract
 
@@ -121,7 +166,7 @@ For cc-prompt artifacts consumed by an interceptor, the `metadata` JSONB carries
 |---|---|---|
 | `target_repo` | **Required** for pipeline-consumed cc-prompts | Repository name the interceptor should check out. Missing → the interceptor demotes the artifact back to `draft`. |
 | `target_org` | Optional | Org/owner qualifying `target_repo`. Defaults per interceptor config when omitted. |
-| `content_hash` | **Auto-computed, do not supply** | SHA-256 of `content`, computed server-side on store and on promotion to a locked status. Any caller-supplied value is stripped. Interceptor recomputes and verifies at execution time; a mismatch aborts the run. |
+| `content_hash` | **Auto-computed, do not supply** | SHA-256 of `content`, computed server-side whenever content is stored, through the MCP tools or `/sync/push`. Any caller-supplied value is stripped. Checked, not recomputed, while the artifact is `ready`, `executing` or `completed`: a claim on an artifact whose content does not match fails with `CONTENT_HASH_MISMATCH`. The interceptor also verifies it before the claim. |
 | `base_branch` | Conventional | Branch to base the working branch on (e.g., `main`). |
 | `working_branch` | Conventional | The interceptor-created branch that will carry the change. |
 | `branch_target` | **Deprecated** | Legacy alias for `target_repo`. Kept one release for reader compatibility; prefer `target_repo` in new artifacts. |
@@ -135,7 +180,7 @@ The interceptor's whole state machine is expressed in artifact transitions:
 
 - Poll `list_artifacts({status: "ready"})` for work.
 - `get_artifact` for the full artifact (list items carry summary fields only).
-- `update_artifact(status: "executing", expected_status: "ready", metadata: {claimed_by})` to claim it, then re-read with `get_artifact` and back off if `claimed_by` is not yours.
+- Verify `content_hash`, then `update_artifact(status: "executing", expected_status: "ready", metadata: {claimed_by})` to claim it. On any error, including `STATUS_CONFLICT`, do not run it.
 - Run the executor.
 - `update_artifact(status: "completed", metadata: {...outcome})` when the PR is merged, reverted, or otherwise resolved.
 

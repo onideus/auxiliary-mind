@@ -1055,6 +1055,361 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
     });
   });
 
+  describe("write rules", () => {
+    const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+    const STATUSES = ["draft", "ready", "executing", "completed", "superseded"] as const;
+    const APPROVED = "Approved text.";
+    const ALTERED = "Altered text.";
+
+    interface Seed {
+      status: string;
+      content?: string | null;
+      pointer?: Record<string, unknown> | null;
+      metadata?: Record<string, unknown>;
+    }
+
+    // Direct SQL, so a test can start from any status and any stored hash.
+    async function seedRow(seed: Seed): Promise<string> {
+      return withDb(async (client) => {
+        const res = await client.query(
+          `INSERT INTO artifacts (title, artifact_type, content, pointer, status, scope, metadata)
+           VALUES ('Write rules fixture', 'write-rules', $1, $2::jsonb, $3, 'shared', $4::jsonb)
+           RETURNING id`,
+          [
+            seed.content ?? null,
+            seed.pointer ? JSON.stringify(seed.pointer) : null,
+            seed.status,
+            JSON.stringify(seed.metadata ?? {}),
+          ]
+        );
+        return res.rows[0].id as string;
+      });
+    }
+
+    /** A row with content and the hash that belongs to it. */
+    function seedHashed(status: string, content = APPROVED) {
+      return seedRow({ status, content, metadata: { content_hash: sha256(content) } });
+    }
+
+    /** A row whose content was changed by direct SQL after its hash was stored. */
+    async function seedMismatched(status: string) {
+      const id = await seedHashed(status);
+      await withDb((client) =>
+        client.query("UPDATE artifacts SET content = $1 WHERE id = $2", [ALTERED, id])
+      );
+      return id;
+    }
+
+    async function storedRow(id: string): Promise<Record<string, any>> {
+      return withDb(async (client) => {
+        const res = await client.query("SELECT * FROM artifacts WHERE id = $1", [id]);
+        return res.rows[0];
+      });
+    }
+
+    async function changeOps(entityId: string): Promise<string[]> {
+      return withDb(async (client) => {
+        const res = await client.query(
+          "SELECT op FROM changes WHERE entity_type = 'artifact' AND entity_id = $1 ORDER BY seq",
+          [entityId]
+        );
+        return res.rows.map((r) => r.op as string);
+      });
+    }
+
+    describe("expected_status", () => {
+      it("a stale expected_status without a status change returns STATUS_CONFLICT and writes nothing", async () => {
+        const id = await seedHashed("ready");
+        const before = await storedRow(id);
+        const result = await callTool("update_artifact", {
+          id,
+          title: "must not apply",
+          expected_status: "draft",
+        });
+        expect(result.code).toBe("STATUS_CONFLICT");
+        expect(result.message).toBe("Expected status draft; current status is ready.");
+        expect(result.current).toMatchObject({ id, status: "ready" });
+        expect(await storedRow(id)).toEqual(before);
+      });
+
+      it("a matching expected_status without a status change applies", async () => {
+        const id = await seedHashed("ready");
+        const result = await callTool("update_artifact", {
+          id,
+          title: "Renamed",
+          expected_status: "ready",
+        });
+        expect(result.title).toBe("Renamed");
+      });
+
+      it("STATUS_CONFLICT is reported before INVALID_STATUS_TRANSITION", async () => {
+        const id = await seedHashed("completed");
+        const result = await callTool("update_artifact", {
+          id,
+          status: "executing",
+          expected_status: "ready",
+        });
+        expect(result.code).toBe("STATUS_CONFLICT");
+      });
+
+      it("a claim that starts after another claim has committed gets STATUS_CONFLICT", async () => {
+        const id = await seedHashed("ready");
+        const claim = (claimedBy: string) =>
+          callTool("update_artifact", {
+            id,
+            status: "executing",
+            expected_status: "ready",
+            metadata: { claimed_by: claimedBy },
+          });
+        expect((await claim("interceptor-a")).status).toBe("executing");
+        expect((await claim("interceptor-b")).code).toBe("STATUS_CONFLICT");
+        expect((await storedRow(id)).metadata.claimed_by).toBe("interceptor-a");
+      });
+
+      it("of three simultaneous claims without expected_status exactly one applies", async () => {
+        const id = await seedHashed("ready");
+        const claimants = ["interceptor-a", "interceptor-b", "interceptor-c"];
+
+        const results = await withDb((holder) =>
+          withDb(async (observer) => {
+            let claims: Promise<any[]>;
+            await holder.query("BEGIN");
+            try {
+              await holder.query("SELECT 1 FROM artifacts WHERE id = $1 FOR UPDATE", [id]);
+              claims = Promise.all(
+                claimants.map((claimedBy) =>
+                  callTool("update_artifact", {
+                    id,
+                    status: "executing",
+                    metadata: { claimed_by: claimedBy },
+                  })
+                )
+              );
+              // Every claim has done its first read once it waits for the row.
+              const deadline = Date.now() + 5_000;
+              for (;;) {
+                const res = await observer.query(
+                  `SELECT count(*)::int AS n FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'`
+                );
+                if (res.rows[0].n === claimants.length) break;
+                if (Date.now() > deadline) {
+                  throw new Error(`only ${res.rows[0].n} claims reached the row lock`);
+                }
+                await new Promise((r) => setTimeout(r, 25));
+              }
+            } finally {
+              await holder.query("COMMIT");
+            }
+            return claims;
+          })
+        );
+
+        const applied = results.filter((r) => !r.error);
+        expect(applied).toHaveLength(1);
+        expect(results.filter((r) => r.code === "STATUS_CONFLICT")).toHaveLength(2);
+        expect((await storedRow(id)).metadata.claimed_by).toBe(applied[0].metadata.claimed_by);
+      }, 30_000);
+    });
+
+    it("status transitions: all 25 pairs", async () => {
+      const allowed: Record<string, string[]> = {
+        draft: ["draft", "ready", "superseded"],
+        ready: ["ready", "executing", "draft", "superseded"],
+        executing: ["executing", "completed", "ready", "superseded"],
+        completed: ["completed", "superseded"],
+        superseded: ["superseded"],
+      };
+      for (const from of STATUSES) {
+        for (const to of STATUSES) {
+          const id = await seedHashed(from);
+          const result = await callTool("update_artifact", { id, status: to });
+          const ok = allowed[from].includes(to);
+          expect(ok ? result.status : result.code, `${from} -> ${to}`).toBe(
+            ok ? to : "INVALID_STATUS_TRANSITION"
+          );
+          expect((await storedRow(id)).status, `${from} -> ${to}`).toBe(ok ? to : from);
+        }
+      }
+    }, 30_000);
+
+    it("content writes racing a promotion never change a ready artifact", async () => {
+      for (let round = 0; round < 25; round++) {
+        const original = `round ${round}: original`;
+        const id = await seedHashed("draft", original);
+        const texts = [`round ${round}: first edit`, `round ${round}: second edit`];
+        const [first, , second] = await Promise.all([
+          callTool("update_artifact", { id, content: texts[0] }),
+          callTool("update_artifact", { id, status: "ready" }),
+          callTool("update_artifact", { id, content: texts[1] }),
+        ]);
+
+        const written = [first, second].filter((r) => !r.error);
+        for (const r of written) expect(r.status).toBe("draft");
+        const row = await storedRow(id);
+        expect([original, ...written.map((r) => r.content)]).toContain(row.content);
+        expect(row.metadata.content_hash).toBe(sha256(row.content));
+      }
+    }, 30_000);
+
+    describe("a locked artifact whose content does not match its hash", () => {
+      it("refuses a metadata-only update and writes nothing", async () => {
+        const id = await seedMismatched("ready");
+        const before = await storedRow(id);
+        const result = await callTool("update_artifact", { id, metadata: { note: "x" } });
+        expect(result).toEqual({
+          error: true,
+          code: "CONTENT_HASH_MISMATCH",
+          message:
+            "Stored content_hash does not match this ready artifact's content. Nothing was written. Move a ready artifact to draft to review it and promote it again (an executing one: to ready first), or set it to superseded.",
+        });
+        expect(await storedRow(id)).toEqual(before);
+      });
+
+      it("refuses a claim and writes nothing", async () => {
+        const id = await seedMismatched("ready");
+        const before = await storedRow(id);
+        const result = await callTool("update_artifact", {
+          id,
+          status: "executing",
+          expected_status: "ready",
+          metadata: { claimed_by: "interceptor-a" },
+        });
+        expect(result.code).toBe("CONTENT_HASH_MISMATCH");
+        expect(await storedRow(id)).toEqual(before);
+      });
+
+      it("can be superseded with metadata, and keeps its old hash through a later title edit", async () => {
+        const id = await seedMismatched("ready");
+        const retired = await callTool("update_artifact", {
+          id,
+          status: "superseded",
+          metadata: { reason: "retired" },
+        });
+        expect(retired.status).toBe("superseded");
+        expect(retired.metadata).toEqual({ content_hash: sha256(APPROVED), reason: "retired" });
+
+        const renamed = await callTool("update_artifact", { id, title: "Retired" });
+        expect(renamed.title).toBe("Retired");
+        expect(renamed.metadata.content_hash).toBe(sha256(APPROVED));
+      });
+
+      it("moves from ready to draft with the hash of its current content, then promotes and claims", async () => {
+        const id = await seedMismatched("ready");
+        const draft = await callTool("update_artifact", {
+          id,
+          status: "draft",
+          metadata: { mismatched_hash: sha256(APPROVED) },
+        });
+        expect(draft.status).toBe("draft");
+        expect(draft.content).toBe(ALTERED);
+        expect(draft.metadata).toEqual({
+          content_hash: sha256(ALTERED),
+          mismatched_hash: sha256(APPROVED),
+        });
+        expect((await callTool("update_artifact", { id, status: "ready" })).status).toBe("ready");
+        expect((await callTool("update_artifact", { id, status: "executing" })).status).toBe(
+          "executing"
+        );
+      });
+
+      it("cannot move from executing to completed", async () => {
+        const id = await seedMismatched("executing");
+        const result = await callTool("update_artifact", { id, status: "completed" });
+        expect(result.code).toBe("CONTENT_HASH_MISMATCH");
+        expect((await storedRow(id)).status).toBe("executing");
+      });
+
+      it("moves from executing to ready with its old hash, and from there to draft", async () => {
+        const id = await seedMismatched("executing");
+        const ready = await callTool("update_artifact", { id, status: "ready" });
+        expect(ready.status).toBe("ready");
+        expect(ready.metadata.content_hash).toBe(sha256(APPROVED));
+
+        const draft = await callTool("update_artifact", { id, status: "draft" });
+        expect(draft.status).toBe("draft");
+        expect(draft.metadata.content_hash).toBe(sha256(ALTERED));
+      });
+    });
+
+    it("a content write on a superseded artifact recomputes the hash", async () => {
+      const id = await seedMismatched("superseded");
+      const result = await callTool("update_artifact", { id, content: "New text." });
+      expect(result.metadata.content_hash).toBe(sha256("New text."));
+    });
+
+    it("a ready artifact with content and no stored hash gets one on a title edit", async () => {
+      const id = await seedRow({ status: "ready", content: APPROVED });
+      const result = await callTool("update_artifact", { id, title: "Renamed" });
+      expect(result.metadata.content_hash).toBe(sha256(APPROVED));
+    });
+
+    it("an artifact with neither content nor pointer can be superseded", async () => {
+      const id = await seedRow({ status: "draft" });
+      const result = await callTool("update_artifact", { id, status: "superseded" });
+      expect(result.status).toBe("superseded");
+    });
+
+    it("a ready pointer-only artifact with the hash of the empty string takes metadata and a claim", async () => {
+      const id = await seedRow({
+        status: "ready",
+        pointer: { type: "url", href: "https://example.com/report" },
+        metadata: { content_hash: sha256("") },
+      });
+      const noted = await callTool("update_artifact", { id, metadata: { note: "x" } });
+      expect(noted.metadata).toEqual({ content_hash: sha256(""), note: "x" });
+      const claimed = await callTool("update_artifact", { id, status: "executing" });
+      expect(claimed.status).toBe("executing");
+      expect(claimed.metadata.content_hash).toBe(sha256(""));
+    });
+
+    it("a blank artifact_type on update is a VALIDATION_ERROR", async () => {
+      const id = await seedHashed("draft");
+      const result = await callTool("update_artifact", { id, artifact_type: "   " });
+      expect(result.code).toBe("VALIDATION_ERROR");
+      expect((await storedRow(id)).artifact_type).toBe("write-rules");
+    });
+
+    describe("change log", () => {
+      it("one row per successful create and update", async () => {
+        const created = await callTool("create_artifact", {
+          title: "Change log fixture",
+          artifact_type: "write-rules",
+          scope: "shared",
+          content: APPROVED,
+        });
+        expect(await changeOps(created.id)).toEqual(["insert"]);
+        await callTool("update_artifact", { id: created.id, title: "Renamed" });
+        expect(await changeOps(created.id)).toEqual(["insert", "update"]);
+      });
+
+      it("no row for a refused update", async () => {
+        const id = await seedHashed("ready");
+        const refused = [
+          await callTool("update_artifact", { id, title: "x", expected_status: "draft" }),
+          await callTool("update_artifact", { id, status: "completed" }),
+          await callTool("update_artifact", { id, content: "x" }),
+          await callTool("update_artifact", { id, artifact_type: " " }),
+        ];
+        expect(refused.map((r) => r.code)).toEqual([
+          "STATUS_CONFLICT",
+          "INVALID_STATUS_TRANSITION",
+          "CANNOT_MODIFY_LOCKED_ARTIFACT",
+          "VALIDATION_ERROR",
+        ]);
+        expect(await changeOps(id)).toEqual([]);
+      });
+
+      it("an update by uppercase id is logged under the lowercase id only", async () => {
+        const id = await seedHashed("draft");
+        const result = await callTool("update_artifact", { id: id.toUpperCase(), title: "Renamed" });
+        expect(result.id).toBe(id);
+        expect(await changeOps(id)).toEqual(["update"]);
+        expect(await changeOps(id.toUpperCase())).toEqual([]);
+      });
+    });
+  });
+
   describe("edit_artifact", () => {
     const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 

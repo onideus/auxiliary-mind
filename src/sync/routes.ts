@@ -5,6 +5,14 @@ import { config } from "../config.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
 import type { EntityType } from "../db/changes.js";
+import { baseUpdatedAtIsStale } from "../db/updated-at.js";
+import {
+  artifactConflictCode,
+  deleteArtifactInTx,
+  insertArtifactInTx,
+  updateArtifactInTx,
+} from "../artifacts/store.js";
+import type { ArtifactRow, ArtifactWriteConflict } from "../artifacts/store.js";
 import {
   PROVENANCE_VALUES,
   conflictCode,
@@ -44,7 +52,18 @@ import { HANDOFFS_DIR } from "../tools/handoff.js";
  * fall through into a plain update. Note writes go through the shared store
  * in src/notes/store.ts, the same code the MCP note tools use, so versioning,
  * history, and preconditions cannot drift between the two paths. Design:
- * docs/design/note-lifecycle.md §8.
+ * docs/design/note-lifecycle.md §8. Artifact writes likewise go through
+ * src/artifacts/store.ts, shared with the MCP artifact tools.
+ *
+ * Artifact rules on push, the same as on update_artifact: status transitions
+ * are enforced (INVALID_STATUS_TRANSITION); while an artifact is ready,
+ * executing or completed, an update that carries `content` and a delete are
+ * refused (CANNOT_MODIFY_LOCKED_ARTIFACT); a locked artifact whose stored
+ * content_hash does not match its content refuses updates, apart from the
+ * moves that lead out of that state (CONTENT_HASH_MISMATCH). These are per-op
+ * `conflict` results with the current row. A blank `artifact_type`, or
+ * clearing the only content of an artifact without a pointer, is a per-op
+ * `error` (VALIDATION_ERROR).
  *
  * Preconditions. The allowed keys are exactly `base_updated_at` (string),
  * `expected_status` (string) and `expected_version` (integer >= 1). The body
@@ -219,18 +238,6 @@ class OpRejected extends Error {
     super(message);
     this.name = "OpRejected";
   }
-}
-
-/**
- * Is the client's claimed `base_updated_at` stale against the row's current
- * updated_at? The driver hands back a Date; clients echo the ISO string they
- * received in a snapshot, so compare against toISOString() with a plain
- * string-equality fallback. Shared by the task and artifact update paths
- * (notes compare through the shared store, which applies the same rule).
- */
-function baseUpdatedAtIsStale(currentUpdatedAt: unknown, claimed: string): boolean {
-  const iso = (currentUpdatedAt as { toISOString?: () => string } | null)?.toISOString?.();
-  return iso !== claimed && String(currentUpdatedAt) !== claimed;
 }
 
 const taskPatchSchema = z
@@ -558,112 +565,73 @@ const artifactPatchSchema = z
   })
   .strict();
 
+function artifactSnapshot(row: ArtifactRow): Record<string, unknown> {
+  return row as unknown as Record<string, unknown>;
+}
+
+/**
+ * Map a refused store write onto the push result. An outcome that depends on
+ * the row's state is a conflict carrying the row as stored; a value the
+ * server refuses whatever the row looks like is a per-op error.
+ */
+function artifactConflict(conflict: ArtifactWriteConflict): ApplyResult {
+  if (conflict.kind === "validation") {
+    throw new OpRejected("VALIDATION_ERROR", conflict.message);
+  }
+  return {
+    status: "conflict" as const,
+    snapshot: null,
+    conflict: {
+      reason: artifactConflictCode(conflict),
+      current: conflict.kind === "not_found" ? null : artifactSnapshot(conflict.current),
+    },
+  };
+}
+
 async function applyArtifactOp(op: NormalisedOp, client: PoolClient): Promise<ApplyResult> {
-  if (op.op === "insert") {
-    const payload = artifactPatchSchema.parse(op.payload ?? {});
-    const res = await client.query<Record<string, unknown>>(
-      `INSERT INTO artifacts (id, title, artifact_type, content, status, scope, tags, execution_order)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING *`,
-      [
-        op.entity_id,
-        payload.title ?? "(untitled)",
-        payload.artifact_type ?? "note",
-        payload.content ?? null,
-        payload.status ?? "draft",
-        payload.scope ?? "personal",
-        payload.tags ?? [],
-        payload.execution_order ?? null,
-      ]
-    );
-    const change = await appendChange(client, "artifact", op.entity_id, "insert");
-    return { status: "applied" as const, snapshot: res.rows[0], seq: change.seq };
+  switch (op.op) {
+    case "insert": {
+      const payload = artifactPatchSchema.parse(op.payload ?? {});
+      const result = await insertArtifactInTx(
+        client,
+        {
+          ...payload,
+          title: payload.title ?? "(untitled)",
+          artifact_type: payload.artifact_type ?? "note",
+          scope: payload.scope ?? "personal",
+        },
+        { id: op.entity_id }
+      );
+      if (!result.ok) return artifactConflict(result.conflict);
+      const { row, seq } = result.value;
+      return { status: "applied" as const, snapshot: artifactSnapshot(row), seq };
+    }
+
+    case "update": {
+      const payload = artifactPatchSchema.parse(op.payload ?? {});
+      const result = await updateArtifactInTx(client, op.entity_id, payload, {
+        expectedStatus: op.precondition.expected_status,
+        baseUpdatedAt: op.precondition.base_updated_at,
+      });
+      if (!result.ok) return artifactConflict(result.conflict);
+      const { row, seq } = result.value;
+      return { status: "applied" as const, snapshot: artifactSnapshot(row), seq };
+    }
+
+    case "delete": {
+      const result = await deleteArtifactInTx(client, op.entity_id);
+      if (!result.ok) return artifactConflict(result.conflict);
+      return { status: "applied" as const, snapshot: null, seq: result.value.seq };
+    }
+
+    // `supersede` is a notes-only op: reject it per op rather than letting it
+    // be applied (and logged) as something it is not.
+    case "supersede":
+      throw new OpRejected(
+        "UNSUPPORTED_OP",
+        `op '${op.op}' is not supported for entity_type 'artifact'`
+      );
   }
-  if (op.op === "delete") {
-    await client.query("DELETE FROM artifacts WHERE id = $1", [op.entity_id]);
-    const change = await appendChange(client, "artifact", op.entity_id, "delete");
-    return { status: "applied" as const, snapshot: null, seq: change.seq };
-  }
-  // Only `update` remains. `supersede` is a notes-only op: reject it per op
-  // rather than letting it fall through into the update code.
-  if (op.op !== "update") {
-    throw new OpRejected(
-      "UNSUPPORTED_OP",
-      `op '${op.op}' is not supported for entity_type 'artifact'`
-    );
-  }
-  // update — conditional on expected_status when the caller supplies one and
-  // the mutation itself changes status. Mirrors the item-3 pattern in
-  // update_artifact.
-  const payload = artifactPatchSchema.parse(op.payload ?? {});
-  const precondition = op.precondition;
-  const current = await client.query<Record<string, unknown>>(
-    "SELECT * FROM artifacts WHERE id = $1",
-    [op.entity_id]
-  );
-  if (current.rows.length === 0) {
-    return {
-      status: "conflict" as const,
-      snapshot: null,
-      conflict: { reason: "NOT_FOUND", current: null },
-    };
-  }
-  // Precondition: base updated_at, compared exactly as the task path does.
-  // (Previously accepted by the schema but never checked for artifacts - a
-  // guard that was silently absent.)
-  if (
-    typeof precondition.base_updated_at === "string" &&
-    baseUpdatedAtIsStale(current.rows[0].updated_at, precondition.base_updated_at)
-  ) {
-    return {
-      status: "conflict" as const,
-      snapshot: null,
-      conflict: { reason: "STALE_BASE", current: current.rows[0] },
-    };
-  }
-  const currentStatus = String(current.rows[0].status);
-  // expected_status is enforced whenever the caller supplies one, whether or
-  // not the payload changes status. Matches applyTaskOp and the artifact MCP
-  // update path. See CLAUDE.md sync section for the contract and why we
-  // chose the stricter semantic.
-  const hasExpected = typeof precondition.expected_status === "string";
-  if (hasExpected && currentStatus !== precondition.expected_status) {
-    return {
-      status: "conflict" as const,
-      snapshot: null,
-      conflict: { reason: "STATUS_CONFLICT", current: current.rows[0] },
-    };
-  }
-  const sets: string[] = [];
-  const params: unknown[] = [];
-  let idx = 1;
-  for (const [k, v] of Object.entries(payload)) {
-    sets.push(`${k} = $${idx++}`);
-    params.push(v);
-  }
-  if (sets.length === 0) {
-    return { status: "applied" as const, snapshot: current.rows[0] };
-  }
-  const idParam = `$${idx++}`;
-  const conditional = hasExpected ? ` AND status = $${idx++}` : "";
-  const conditionalParams = hasExpected ? [precondition.expected_status] : [];
-  const upd = await client.query<Record<string, unknown>>(
-    `UPDATE artifacts SET ${sets.join(", ")} WHERE id = ${idParam}${conditional} RETURNING *`,
-    [...params, op.entity_id, ...conditionalParams]
-  );
-  if (upd.rows.length === 0 && hasExpected) {
-    const reread = await client.query<Record<string, unknown>>(
-      "SELECT * FROM artifacts WHERE id = $1",
-      [op.entity_id]
-    );
-    return {
-      status: "conflict" as const,
-      snapshot: null,
-      conflict: { reason: "STATUS_CONFLICT", current: reread.rows[0] ?? null },
-    };
-  }
-  const change = await appendChange(client, "artifact", op.entity_id, "update");
-  return { status: "applied" as const, snapshot: upd.rows[0], seq: change.seq };
 }
 
 // ── Push op schema ───────────────────────────────────────────────────
@@ -938,10 +906,11 @@ async function processPushOp(op: PushOp): Promise<
 
 /**
  * Content_hash shape. The server computes hashes with
- * `createHash("sha256").update(...).digest("hex")` in src/tools/artifacts.ts,
- * which always emits 64 lowercase hex chars. We validate that shape before the
- * value ever reaches SQL so a malformed path parameter can't force a wasted
- * table scan or leak a driver-level error.
+ * `createHash("sha256").update(...).digest("hex")` (computeContentHash in
+ * src/artifacts/store.ts, used by the MCP tools and /sync/push alike), which
+ * always emits 64 lowercase hex chars. We validate that shape before the value
+ * ever reaches SQL so a malformed path parameter can't force a wasted table
+ * scan or leak a driver-level error.
  */
 const CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
 
