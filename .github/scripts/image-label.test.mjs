@@ -5,15 +5,15 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-const SCRIPT = fileURLToPath(new URL("./image-revision.sh", import.meta.url));
+const SCRIPT = fileURLToPath(new URL("./image-label.sh", import.meta.url));
 const REVISION = "org.opencontainers.image.revision";
 
 // A stand-in for docker: `raw` answers the --raw read of the tag, `image` the
 // read of the image config. Each is [exit code, output].
-describe("image-revision", () => {
+describe("image-label", () => {
   let dir;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "image-revision-"));
+    dir = mkdtempSync(join(tmpdir(), "image-label-"));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -24,7 +24,7 @@ describe("image-revision", () => {
       `#!/bin/sh\ncase " $* " in *" --raw "*) ${answer(raw)};; *) ${answer(image)};; esac\n`,
     );
     chmodSync(join(dir, "docker"), 0o755);
-    const { status, stdout } = spawnSync("bash", [SCRIPT, "registry/o/p:1.0.0"], {
+    const { status, stdout } = spawnSync("bash", [SCRIPT, "registry/o/p:1.0.0", REVISION], {
       encoding: "utf8",
       env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` },
     });
@@ -50,7 +50,7 @@ describe("image-revision", () => {
     ["a multi-platform image", { "linux/amd64": config({ [REVISION]: "abc" }), "linux/arm64": config({}) }, "abc\n"],
     ["a single-platform image", config({ [REVISION]: "abc" }), "abc\n"],
     ["an image without the label", config(null), "unknown\n"],
-  ])("reads the commit of %s", (_, image, expected) => {
+  ])("reads the label of %s", (_, image, expected) => {
     expect(run({ image: [0, JSON.stringify(image)] })).toEqual({ status: 0, stdout: expected });
   });
 });

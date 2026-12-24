@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,16 +9,20 @@ import { afterEach, describe, expect, it } from "vitest";
 const SCRIPT = fileURLToPath(new URL("./prune-images.mjs", import.meta.url));
 const INDEX = "application/vnd.oci.image.index.v1+json";
 const MANIFEST = "application/vnd.oci.image.manifest.v1+json";
-const digest = (name) => `sha256:${name}`;
 const daysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
-const part = { mediaType: MANIFEST, layers: [] };
-const index = (...names) => ({
+// Functions, so that an index can name parts that come later in the list.
+const part = (name) => ({ mediaType: MANIFEST, layers: [], annotations: { name } });
+const index = (...names) => () => ({
   mediaType: INDEX,
   manifests: names.map((name) => ({
     mediaType: name.endsWith("-index") ? INDEX : MANIFEST,
     digest: digest(name),
   })),
 });
+// The digest is the hash of the bytes the registry sends, as in a real one.
+const body = (name) => JSON.stringify(FIXTURE.find(([n]) => n === name)[3](name));
+const digest = (name) => `sha256:${createHash("sha256").update(body(name)).digest("hex")}`;
+const nameOf = (wanted) => FIXTURE.find(([name]) => digest(name) === wanted)?.[0];
 
 // [name, tags, age in days, manifest]
 const FIXTURE = [
@@ -50,22 +56,23 @@ let server;
 afterEach(() => server?.close());
 
 /** Runs the real script against one server that plays the API and the registry. */
-async function prune({ env = {}, unreadable, unlisted, failDelete = {} } = {}) {
+async function prune({ env = { DRY_RUN: "false" }, replace = {}, unlisted, failDelete = {} } = {}) {
   const versions = FIXTURE.map(([name, tags, age], i) => ({
     id: i + 1,
     name: digest(name),
     updated_at: Number.isNaN(age) ? "?" : daysAgo(age),
     metadata: { container: { tags } },
   }));
-  const listed = versions.filter((v) => v.name !== digest(unlisted));
+  const listed = versions.filter((v) => nameOf(v.name) !== unlisted);
   const allTags = FIXTURE.flatMap(([, tags]) => tags);
   const deletes = [];
   server = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
-    const send = (status, body, headers = {}) => {
+    const sendText = (status, text, headers = {}) => {
       res.writeHead(status, { "content-type": "application/json", ...headers });
-      res.end(body && JSON.stringify(body));
+      res.end(text);
     };
+    const send = (status, value, headers) => sendText(status, value && JSON.stringify(value), headers);
     const authorized = (value) => req.headers.authorization === value;
     // Two pages: `next` is what the Link header of the first one names.
     const page = (items, wrap, next) =>
@@ -82,15 +89,14 @@ async function prune({ env = {}, unreadable, unlisted, failDelete = {} } = {}) {
       if (url.pathname.endsWith("/tags/list")) {
         return page(allTags, (tags) => ({ name: "o/p", tags }), "/v2/o/p/tags/list?page=2"); // relative, as registries send it
       }
-      const wanted = url.pathname.split("/").pop();
-      if (wanted === digest(unreadable)) return send(500, {});
-      const found = FIXTURE.find(([name]) => digest(name) === wanted);
-      return found ? send(200, found[3]) : send(404, {});
+      const name = nameOf(url.pathname.split("/").pop());
+      if (!name) return send(404, {});
+      return replace[name] ? send(...replace[name]) : sendText(200, body(name));
     }
     const path = "/users/o/packages/container/p/versions";
     if (!url.pathname.startsWith(path) || !authorized("Bearer gh-token")) return send(404, {});
     if (req.method === "DELETE") {
-      const name = versions[Number(url.pathname.split("/").pop()) - 1].name.replace("sha256:", "");
+      const name = nameOf(versions[Number(url.pathname.split("/").pop()) - 1].name);
       deletes.push(name);
       return send(failDelete[name] ?? 204);
     }
@@ -121,15 +127,26 @@ describe("prune-images", () => {
   });
 
   it("deletes nothing when a kept image cannot be read", async () => {
-    const { code, output, deletes } = await prune({ unreadable: "release" });
+    const { code, output, deletes } = await prune({ replace: { release: [500, {}] } });
     expect(output).toContain("HTTP 500. Nothing was deleted.");
     expect(code).not.toBe(0);
     expect(deletes).toEqual([]);
   });
 
-  it("deletes nothing when the version list lacks a released image", async () => {
-    const { code, output, deletes } = await prune({ unlisted: "release" });
-    expect(output).toContain("lacks released tags the registry has: 1.0.0, 1.0, 1, latest");
+  it("deletes nothing when a reply is not the manifest that was asked for", async () => {
+    const { code, output, deletes } = await prune({ replace: { release: [200, { errors: [] }] } });
+    expect(deletes).toEqual([]);
+    expect(output).toContain("does not match its digest. Nothing was deleted.");
+    expect(code).not.toBe(0);
+  });
+
+  it.each([
+    ["release", "1.0.0, 1.0, 1, latest"],
+    ["recent", "sha-ccccccc"],
+  ])("deletes nothing when the version list lacks the %s index", async (unlisted, tags) => {
+    const { code, output, deletes } = await prune({ unlisted });
+    expect(deletes).toEqual([]);
+    expect(output).toContain(`lacks tags the registry has: ${tags}. Nothing was deleted.`);
     expect(code).not.toBe(0);
     expect(deletes).toEqual([]);
   });
@@ -142,9 +159,17 @@ describe("prune-images", () => {
     expect(output).not.toContain(digest("release"));
   });
 
+  it.each([undefined, "", "true", "True", "no", "0"])("only lists when DRY_RUN is %j", async (value) => {
+    const { code, output, deletes } = await prune({ env: value === undefined ? {} : { DRY_RUN: value } });
+    expect(deletes).toEqual([]);
+    expect(output).toContain("pruned=0, ");
+    expect(output).toContain("would prune=5 (dry run)");
+    expect(code).toBe(0);
+  });
+
   it("refuses less than 90 days outside a dry run", async () => {
-    const { code, output, deletes } = await prune({ env: { RETENTION_DAYS: "0" } });
-    expect(output).toContain("allowed only with DRY_RUN=true");
+    const { code, output, deletes } = await prune({ env: { DRY_RUN: "false", RETENTION_DAYS: "0" } });
+    expect(output).toContain("allowed only on a dry run");
     expect(code).not.toBe(0);
     expect(deletes).toEqual([]);
   });
@@ -157,5 +182,26 @@ describe("prune-images", () => {
     const failed = await prune({ failDelete: { old: 500 } });
     expect(failed.code).not.toBe(0);
     expect(failed.deletes).toEqual(["old"]);
+  });
+});
+
+// The expression that cleanup.yml passes as DRY_RUN. For these values it means
+// the same in JavaScript as on GitHub, where an unset variable is empty and a
+// scheduled run has no inputs.
+describe("the switch in cleanup.yml", () => {
+  const workflow = readFileSync(new URL("../workflows/cleanup.yml", import.meta.url), "utf8");
+  const expression = workflow.match(/^ +DRY_RUN: \$\{\{ (.+) \}\}$/m)[1];
+  const dryRun = new Function("vars", "inputs", `return String(${expression})`);
+
+  it.each([
+    ["", undefined, "true"],
+    ["", true, "true"],
+    ["", false, "true"],
+    ["yes", undefined, "true"],
+    ["true", undefined, "false"],
+    ["true", true, "true"],
+    ["true", false, "false"],
+  ])("CLEANUP_DELETE=%j with the dry_run input %j gives DRY_RUN=%s", (CLEANUP_DELETE, dry_run, expected) => {
+    expect(dryRun({ CLEANUP_DELETE }, { dry_run })).toBe(expected);
   });
 });

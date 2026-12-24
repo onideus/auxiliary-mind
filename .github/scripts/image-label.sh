@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Prints the commit a published image was stamped from, or "unknown" if the
-# image does not say. Prints nothing if the tag does not exist.
+# Prints one label of a published image, or "unknown" if the image does not have
+# it. Prints nothing if the tag does not exist.
 #
 # buildx ends the error for a missing tag with "not found". Any other failure
 # exits non-zero: a registry fault must never look like a version that is free.
 #
-# Usage: image-revision.sh <image>:<tag>
+# Usage: image-label.sh <image>:<tag> <label>
 set -euo pipefail
 
 errors=$(mktemp)
@@ -23,4 +23,4 @@ fi
 
 # One platform gives a single config; several give a map keyed by platform.
 docker buildx imagetools inspect "$1" --format '{{json .Image}}' \
-  | jq -r '(.["linux/amd64"] // .).config.Labels["org.opencontainers.image.revision"] // "unknown"'
+  | jq -r --arg label "$2" '(.["linux/amd64"] // .).config.Labels[$label] // "unknown"'

@@ -510,7 +510,7 @@ Pick version + newest sha image → for each architecture on its own native runn
 | `1` | The newest `1.x.y`, from 1.0.0 on. There is no `0` tag, because 0.x versions promise nothing to each other. |
 | `latest` | The newest stable release, across major versions. |
 
-Every tag is one multi-platform image, and Docker picks the architecture. A release moves a floating tag only if it is the highest stable version that the tag covers, so a patch to an older line never moves `latest` back. A prerelease moves none of them. The `sha-*` tags are unreleased builds and the `release-*` tags are the parts of a release; use neither in a deployment.
+Every tag is one multi-platform image, and Docker picks the architecture. A release moves a floating tag only if it is the highest stable version that the tag covers, so a patch to an older line never moves `latest` back. That also counts a newer release that moved its tags and then failed before it was finished. A prerelease moves none of them. The `sha-*` tags are unreleased builds and the `release-*` tags are the parts of a release; use neither in a deployment.
 
 Every GitHub Release carries these files for downstream consumers:
 
@@ -543,12 +543,18 @@ A stable release first checks which tag `docker-compose.yml` and the example bel
 
 If newer commits on `main` have no image yet (ci failed, or `image.yml` is still running), the release uses the newest commit that has one and warns about the ones it skipped. Pass `-f source_sha=<commit>` to choose a commit explicitly.
 
-**Cleanup:** `cleanup.yml` runs weekly. It keeps every image with a tag that does not start with `sha-`, everything newer than 90 days, and every part that a kept image lists. It deletes the rest, untagged leftovers included. If it cannot read the full picture from the registry, it deletes nothing. A release that fails after pushing leaves its `release-<version>-<arch>` tags behind, and cleanup keeps those for good. A manual run only lists what it would delete:
+**Cleanup:** `cleanup.yml` runs weekly. It keeps every image with a tag that does not start with `sha-`, everything newer than 90 days, and every part that a kept image lists. Everything else, untagged leftovers included, is up for deletion. If it cannot read the full picture from the registry, it deletes nothing and fails. The `release-<version>-<arch>` tags are kept for good, also those of a release that failed.
+
+**Deleting is off until you turn it on.** Until the repository variable `CLEANUP_DELETE` is `true`, every run, scheduled or manual, only lists what it would delete. Read a dry run first, then turn it on:
 
 ```bash
-gh workflow run cleanup.yml                    # dry run
-gh workflow run cleanup.yml -f dry_run=false   # delete now
+gh workflow run cleanup.yml                         # list, delete nothing
+gh variable set CLEANUP_DELETE --body true          # from now on, the weekly run deletes
+gh workflow run cleanup.yml -f dry_run=false        # delete now; needs CLEANUP_DELETE too
+gh variable delete CLEANUP_DELETE                   # back to listing only
 ```
+
+GitHub can [restore a deleted version](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) for 30 days.
 
 ## Pulling Without Cloning
 

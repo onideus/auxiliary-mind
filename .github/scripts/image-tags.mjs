@@ -8,9 +8,13 @@
 //   stable from 1.0  exact, <major>.<minor>, <major>, latest
 //
 // Run directly, reads VERSION and GIT_TAGS (one tag per line) and prints one
-// image tag per line, exact version first. No dependencies.
+// image tag per line, exact version first. It also asks the registry which
+// versions the floating tags of IMAGE hold now: a release that failed after
+// moving them has no git tag yet, and must not be moved back over either.
+// Needs docker buildx and jq. No other dependencies.
 
-import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const STABLE_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
 const parse = (tag) => STABLE_RE.exec(tag)?.slice(1).map(Number) ?? null;
@@ -30,7 +34,17 @@ export function imageTags(version, gitTags) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (!process.env.VERSION) throw new Error("VERSION is required");
+  const { VERSION, IMAGE } = process.env;
+  if (!VERSION || !IMAGE) throw new Error("VERSION and IMAGE are required");
   const gitTags = (process.env.GIT_TAGS ?? "").split("\n").filter(Boolean);
-  console.log(imageTags(process.env.VERSION, gitTags).join("\n"));
+  // Throws if the registry cannot be read. A missing tag gives nothing, and an
+  // image without the label "unknown"; neither counts as a version.
+  const versionHeldBy = (tag) =>
+    execFileSync(
+      "bash",
+      [fileURLToPath(new URL("./image-label.sh", import.meta.url)), `${IMAGE}:${tag}`, "org.opencontainers.image.version"],
+      { encoding: "utf8" },
+    ).trim();
+  const published = imageTags(VERSION, []).slice(1).map(versionHeldBy);
+  console.log(imageTags(VERSION, [...gitTags, ...published]).join("\n"));
 }

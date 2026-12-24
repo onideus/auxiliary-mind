@@ -3,7 +3,8 @@ name: cleanup
 on:
   schedule:
     - cron: '0 6 * * 0'
-  # A manual run lists what it would delete, unless told otherwise.
+  # A manual run lists what it would delete, unless dry_run is turned off. The
+  # repository variable CLEANUP_DELETE must allow deleting as well; see below.
   workflow_dispatch:
     inputs:
       dry_run:
@@ -43,11 +44,14 @@ jobs:
       # Keeps every version with a tag other than sha-*, everything newer than
       # the retention window, and every manifest those list. Deletes the rest,
       # untagged leftovers included. The script explains the order.
+      # Until the owner has read a dry run and set the variable, every run,
+      # scheduled or manual, only lists.
       - name: Prune old images
         id: prune
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run || false }}
+          # Deletes only when the repository variable CLEANUP_DELETE is "true".
+          DRY_RUN: ${{ vars.CLEANUP_DELETE != 'true' || inputs.dry_run || false }}
           RETENTION_DAYS: ${{ inputs.retention_days || '90' }}
         run: node .github/scripts/prune-images.mjs
 
@@ -58,6 +62,9 @@ jobs:
           url: ${{ secrets.NTFY_URL }}
           token: ${{ secrets.NTFY_TOKEN }}
           title: GHCR cleanup ${{ job.status }}
-          message: Pruned ${{ steps.prune.outputs.pruned || '?' }}, preserved ${{ steps.prune.outputs.preserved || '?' }}
+          message: >-
+            ${{ steps.prune.outputs.would_prune
+            && format('Dry run, nothing deleted. Would prune {0}, preserve {1}', steps.prune.outputs.would_prune, steps.prune.outputs.preserved)
+            || format('Pruned {0}, preserved {1}', steps.prune.outputs.pruned || '?', steps.prune.outputs.preserved || '?') }}
           priority: ${{ job.status == 'success' && 'default' || 'high' }}
           tags: ${{ job.status == 'success' && 'broom' || 'x' }}

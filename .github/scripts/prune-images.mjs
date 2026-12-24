@@ -6,23 +6,26 @@
 // Deleting one of the parts leaves the tag in place and breaks the pull, and
 // the version list does not say what points at what. So, in this order:
 //
-//   1. Read the registry's tags, then every version. If a released tag is not
-//      among the versions, the list is incomplete: delete nothing.
+//   1. Read the registry's tags, then every version. If any tag is not among
+//      the versions, the list is incomplete: delete nothing.
 //   2. Keep every version with a tag that does not start with "sha-", and every
 //      version newer than the retention window.
 //   3. Keep everything a kept index lists, whatever its age or tags.
-//   4. If any manifest cannot be read, delete nothing.
+//   4. If any manifest cannot be read, or is not the content its digest names,
+//      delete nothing.
 //   5. Delete the rest, sha-<short> indexes before their parts.
 //
 // Env:
 //   OWNER, PACKAGE   the package, e.g. onideus and auxiliary-mind
 //   GITHUB_TOKEN     token that can read and delete the package's versions
-//   RETENTION_DAYS   default 90; less is refused unless DRY_RUN=true
-//   DRY_RUN          "true" lists what would be deleted and deletes nothing
+//   RETENTION_DAYS   default 90; less is refused on a dry run
+//   DRY_RUN          only the exact word "false" deletes; anything else, or
+//                    nothing, lists what would be deleted
 //   GITHUB_API_URL, REGISTRY_URL   default to GitHub and ghcr.io
 //
 // No dependencies: runs on the runner's Node.
 
+import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 
 const DAY_MS = 86_400_000;
@@ -46,21 +49,27 @@ const PACKAGE = need("PACKAGE");
 const TOKEN = need("GITHUB_TOKEN");
 const API = process.env.GITHUB_API_URL || "https://api.github.com";
 const REGISTRY = process.env.REGISTRY_URL || "https://ghcr.io";
-const DRY_RUN = process.env.DRY_RUN === "true";
+const DRY_RUN = process.env.DRY_RUN !== "false";
 const retentionInput = process.env.RETENTION_DAYS || String(MIN_RETENTION_DAYS);
 if (!/^\d+$/.test(retentionInput)) throw new Error(`RETENTION_DAYS must be a whole number, not '${retentionInput}'`);
 const RETENTION_DAYS = Number(retentionInput);
 if (RETENTION_DAYS < MIN_RETENTION_DAYS && !DRY_RUN) {
-  throw new Error(`RETENTION_DAYS below ${MIN_RETENTION_DAYS} is allowed only with DRY_RUN=true`);
+  throw new Error(`RETENTION_DAYS below ${MIN_RETENTION_DAYS} is allowed only on a dry run`);
 }
 
 const versionsUrl = `${API}/users/${OWNER}/packages/container/${PACKAGE}/versions`;
 const apiHeaders = { Authorization: `Bearer ${TOKEN}`, Accept: "application/vnd.github+json" };
 
-async function get(what, url, headers) {
+async function get(what, url, headers, digest) {
   const res = await fetch(url, { headers });
   if (!res.ok) throw new Error(`${what}: HTTP ${res.status}. Nothing was deleted.`);
-  return { body: await res.json(), link: res.headers.get("link") };
+  const bytes = Buffer.from(await res.arrayBuffer());
+  // Any other reply, such as an error sent with status 200, would read as an
+  // image without parts, and its parts would be deleted.
+  if (digest && digest !== `sha256:${createHash("sha256").update(bytes).digest("hex")}`) {
+    throw new Error(`${what}: the reply does not match its digest. Nothing was deleted.`);
+  }
+  return { body: JSON.parse(bytes.toString("utf8")), link: res.headers.get("link") };
 }
 
 async function getPages(what, firstUrl, headers) {
@@ -93,9 +102,10 @@ const registryTags = (
 const versions = (await getPages("Version list", `${versionsUrl}?per_page=100`, apiHeaders)).flat();
 
 const listedTags = new Set(versions.flatMap(tagsOf));
-const missing = registryTags.filter((tag) => isReleaseTag(tag) && !listedTags.has(tag));
+// The tags were read first, so each one must be on the list by now.
+const missing = registryTags.filter((tag) => !listedTags.has(tag));
 if (missing.length) {
-  throw new Error(`The version list lacks released tags the registry has: ${missing.join(", ")}. Nothing was deleted.`);
+  throw new Error(`The version list lacks tags the registry has: ${missing.join(", ")}. Nothing was deleted.`);
 }
 
 // ── Decide what stays ────────────────────────────────────────────────────────
@@ -112,6 +122,7 @@ for (const digest of toRead) {
     `Manifest ${digest}`,
     `${REGISTRY}/v2/${OWNER}/${PACKAGE}/manifests/${digest}`,
     registryHeaders,
+    digest,
   );
   for (const child of manifest.manifests ?? []) {
     keep.add(child.digest);
@@ -141,5 +152,7 @@ const pruned = DRY_RUN ? 0 : remove.length;
 const preserved = versions.length - remove.length;
 console.log(`Summary: pruned=${pruned}, preserved=${preserved}${DRY_RUN ? `, would prune=${remove.length} (dry run)` : ""}`);
 if (process.env.GITHUB_OUTPUT) {
-  appendFileSync(process.env.GITHUB_OUTPUT, `pruned=${pruned}\npreserved=${preserved}\n`);
+  // would_prune is set on a dry run only.
+  const wouldPrune = DRY_RUN ? `would_prune=${remove.length}\n` : "";
+  appendFileSync(process.env.GITHUB_OUTPUT, `pruned=${pruned}\npreserved=${preserved}\n${wouldPrune}`);
 }
