@@ -1,25 +1,28 @@
 import { query } from "../db/client.js";
 import { generateEmbedding } from "./client.js";
 import { config } from "../config.js";
-import { extractHandoffText, chunkText } from "./text.js";
+import {
+  artifactIndexEntry,
+  chunkText,
+  extractHandoffText,
+  handoffIndexEntries,
+  noteIndexEntry,
+  taskIndexEntry,
+  type ArtifactSource,
+  type NoteSource,
+} from "./text.js";
+import {
+  getPendingEmbeddingsCount,
+  getPendingNonHandoffCount,
+  isTeiConnectivityError,
+} from "./queue.js";
 
 // Re-export for existing consumers
 export { extractHandoffText, chunkText } from "./text.js";
+export { hasPendingEmbedding, getPendingEmbeddingsCount } from "./queue.js";
 
 function toPgVector(embedding: number[]): string {
   return `[${embedding.join(",")}]`;
-}
-
-/**
- * Classify an embedding failure as TEI connectivity (transient) vs malformed-content (permanent).
- * Connectivity failures are worth queueing for later retry; malformed-content failures aren't.
- * Heuristic: TEI 4xx responses indicate bad request content; everything else (5xx, network error,
- * timeout, missing config) is treated as connectivity.
- */
-function isTeiConnectivityError(err: unknown): boolean {
-  const msg = (err as Error | undefined)?.message ?? "";
-  if (/Embedding server error \(4\d\d\)/.test(msg)) return false;
-  return true;
 }
 
 /**
@@ -85,11 +88,8 @@ async function indexHandoffRaw(
   filename: string,
   handoff: Record<string, unknown>
 ): Promise<void> {
-  const text = extractHandoffText(handoff);
-  if (!text.trim()) return;
-
-  const ctx = handoff.active_context as Record<string, unknown> | undefined;
-  const chunks = chunkText(text);
+  const entries = handoffIndexEntries(filename, handoff);
+  if (entries.length === 0) return;
 
   // Delete any existing embeddings for this handoff (old single-row or old chunks)
   await query(
@@ -97,16 +97,8 @@ async function indexHandoffRaw(
     [filename, `${filename}#%`]
   );
 
-  for (let i = 0; i < chunks.length; i++) {
-    const chunkId = `${filename}#chunk_${i}`;
-    const metadata: Record<string, unknown> = {
-      stored_at: handoff.stored_at,
-      session: ctx?.session,
-      chunk_index: i,
-      total_chunks: chunks.length,
-      source_file: filename,
-    };
-    await indexContent("handoff", chunkId, chunks[i], metadata);
+  for (const { contentId, text, metadata } of entries) {
+    await indexContent("handoff", contentId, text, metadata);
   }
 }
 
@@ -136,51 +128,26 @@ async function indexTaskRaw(
   status: string,
   createdAt?: Date | string | null
 ): Promise<void> {
-  const text = [title, context].filter(Boolean).join("\n");
-  const metadata: Record<string, unknown> = { scope, tags, status };
-  if (createdAt) {
-    metadata.created_at =
-      createdAt instanceof Date ? createdAt.toISOString() : createdAt;
-  }
-  await indexContent("task", id, text, metadata);
+  const { contentId, text, metadata } = taskIndexEntry({
+    id,
+    title,
+    context,
+    scope,
+    tags,
+    status,
+    created_at: createdAt,
+  });
+  await indexContent("task", contentId, text, metadata);
 }
 
 /** Raw note indexing — throws on failure. Used by drain path to avoid re-enqueueing. */
-async function indexNoteRaw(
-  id: string,
-  note: {
-    title: string;
-    content: string;
-    domain?: string | null;
-    tags?: string[] | null;
-    scope?: string;
-    created_at?: string;
-  }
-): Promise<void> {
-  const tagLine = note.tags?.length ? note.tags.join(", ") : "";
-  const parts = [note.title, note.content, note.domain ?? "", tagLine];
-  const text = parts.filter((p) => p && p.trim()).join("\n");
-  await indexContent("note", id, text, {
-    note_id: id,
-    domain: note.domain ?? null,
-    tags: note.tags ?? [],
-    scope: note.scope ?? null,
-    created_at: note.created_at ?? null,
-  });
+async function indexNoteRaw(id: string, note: NoteSource): Promise<void> {
+  const { contentId, text, metadata } = noteIndexEntry(id, note);
+  await indexContent("note", contentId, text, metadata);
 }
 
 /** Index a single note. On TEI connectivity failure, queues for later drain. */
-export async function indexNote(
-  id: string,
-  note: {
-    title: string;
-    content: string;
-    domain?: string | null;
-    tags?: string[] | null;
-    scope?: string;
-    created_at?: string;
-  }
-): Promise<IndexOutcome> {
+export async function indexNote(id: string, note: NoteSource): Promise<IndexOutcome> {
   try {
     await indexNoteRaw(id, note);
     return "indexed";
@@ -193,44 +160,16 @@ export async function indexNote(
 }
 
 /** Raw artifact indexing — throws on failure. Used by drain path to avoid re-enqueueing. */
-async function indexArtifactRaw(
-  id: string,
-  artifact: {
-    title: string;
-    content: string | null;
-    artifact_type: string;
-    tags?: string[] | null;
-    status?: string;
-    scope?: string;
-    created_at?: string;
-  }
-): Promise<void> {
-  const tagLine = artifact.tags?.length ? artifact.tags.join(", ") : "";
-  const parts = [artifact.title, artifact.content ?? "", artifact.artifact_type, tagLine];
-  const text = parts.filter((p) => p && p.trim()).join("\n");
+async function indexArtifactRaw(id: string, artifact: ArtifactSource): Promise<void> {
+  const { contentId, text, metadata } = artifactIndexEntry(id, artifact);
   if (!text.trim()) return;
-  await indexContent("artifact", id, text, {
-    artifact_id: id,
-    artifact_type: artifact.artifact_type,
-    tags: artifact.tags ?? [],
-    status: artifact.status ?? null,
-    scope: artifact.scope ?? null,
-    created_at: artifact.created_at ?? null,
-  });
+  await indexContent("artifact", contentId, text, metadata);
 }
 
 /** Index a single artifact. On TEI connectivity failure, queues for later drain. */
 export async function indexArtifact(
   id: string,
-  artifact: {
-    title: string;
-    content: string | null;
-    artifact_type: string;
-    tags?: string[] | null;
-    status?: string;
-    scope?: string;
-    created_at?: string;
-  }
+  artifact: ArtifactSource
 ): Promise<IndexOutcome> {
   try {
     await indexArtifactRaw(id, artifact);
@@ -449,72 +388,6 @@ interface PendingRow {
   id: number;
   content_type: "handoff" | "task" | "note" | "artifact";
   content_id: string;
-}
-
-/**
- * Check whether a specific (content_type, content_id) pair is queued for
- * pending embedding. Returns true on query failure — callers (compaction,
- * backfill) should treat an unknown state as "still pending" and skip,
- * rather than archive content whose embedding we can't confirm.
- */
-export async function hasPendingEmbedding(
-  contentType: "handoff" | "task" | "note" | "artifact",
-  contentId: string
-): Promise<boolean> {
-  try {
-    const result = await query<{ exists: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM pending_embeddings
-         WHERE content_type = $1 AND content_id = $2
-       ) AS exists`,
-      [contentType, contentId]
-    );
-    return Boolean(result.rows[0]?.exists);
-  } catch (err) {
-    console.warn(
-      "[hasPendingEmbedding] Postgres check failed — assuming pending (conservative):",
-      (err as Error).message
-    );
-    return true;
-  }
-}
-
-/**
- * Count rows currently in the pending_embeddings queue.
- * Returns null when the count cannot be read (the table doesn't exist yet, or
- * Postgres is unavailable), so callers can tell "unknown" from an empty queue.
- * Logs nothing: callers decide what a failed count means.
- */
-export async function getPendingEmbeddingsCount(): Promise<number | null> {
-  try {
-    const result = await query<{ count: string }>(
-      `SELECT count(*)::text AS count FROM pending_embeddings`
-    );
-    return Number(result.rows[0]?.count ?? 0);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Count queued rows other than handoffs. Used for `remaining` when a drain runs with
- * `skipHandoffs`. Unlike getPendingEmbeddingsCount, returns 0 if the table doesn't exist
- * yet or Postgres is unavailable, and logs a warning so a failed count is not mistaken for
- * an empty queue.
- */
-async function getPendingNonHandoffCount(): Promise<number> {
-  try {
-    const result = await query<{ count: string }>(
-      `SELECT count(*)::text AS count FROM pending_embeddings WHERE content_type <> 'handoff'`
-    );
-    return Number(result.rows[0]?.count ?? 0);
-  } catch (err) {
-    console.warn(
-      "[indexer] Could not count pending embeddings, reporting remaining=0:",
-      (err as Error).message
-    );
-    return 0;
-  }
 }
 
 export interface DrainOptions {
