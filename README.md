@@ -653,6 +653,8 @@ Corporate npm registries (Artifactory, Nexus) may not proxy all transitive depen
 
 ## Security
 
+To report a problem privately, see [SECURITY.md](SECURITY.md); the design for 1.0 is described in [docs/security-model.md](docs/security-model.md).
+
 This server holds personal operational data — handoff state, tasks, knowledge entries, artifacts, execution logs. It is designed to run behind a reverse proxy that handles authentication. **Never expose the MCP server directly to the internet.**
 
 > **Note:** When using the auth proxy overlay (`docker-compose.auth.yml`), the MCP server still binds to `127.0.0.1:3100` from the base compose file. This means the unauthenticated server remains accessible on localhost. This is intentional for local debugging but should be considered in your deployment security model. A future release will address this in the overlay.
