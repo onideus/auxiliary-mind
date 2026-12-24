@@ -8,9 +8,11 @@
 //   FULL_SHA       commit being released (must be on main)
 //   IMAGE          image repository, e.g. ghcr.io/owner/name
 //   IMAGE_DIGEST   repo@sha256:... of the pushed release image; empty on a dry run
-//   TRIVY_REPORT   path to Trivy's JSON report of the release image (optional)
+//   IMAGE_TAGS     tags this release publishes, separated by spaces or newlines (optional)
+//   TRIVY_REPORT   path to Trivy's JSON report of the amd64 release image (optional)
+//   TRIVY_REPORT_ARM64  the same for the arm64 image; set it when the release has one
 //   PREV_TAG       previous stable release tag (optional; computed if unset)
-//   PREV_TRIVY_REPORT  Trivy JSON report of the previous release's image, scanned
+//   PREV_TRIVY_REPORT  Trivy JSON report of the previous release's amd64 image, scanned
 //                  with the same data (optional). Its vulnerabilities that this
 //                  image no longer has are listed as fixed in this release.
 //   REPO           owner/name; SERVER_URL defaults to https://github.com
@@ -32,7 +34,9 @@ const FULL_SHA = need("FULL_SHA");
 const IMAGE = need("IMAGE");
 const REPO = need("REPO");
 const IMAGE_DIGEST = process.env.IMAGE_DIGEST ?? "";
+const IMAGE_TAGS = (process.env.IMAGE_TAGS ?? "").split(/\s+/).filter(Boolean);
 const TRIVY_REPORT = process.env.TRIVY_REPORT ?? "";
+const TRIVY_REPORT_ARM64 = process.env.TRIVY_REPORT_ARM64 ?? "";
 const SERVER_URL = process.env.SERVER_URL ?? "https://github.com";
 const TOKEN = process.env.GITHUB_TOKEN ?? "";
 const DEPENDABOT_TOKEN = process.env.DEPENDABOT_TOKEN ?? "";
@@ -210,23 +214,28 @@ if (report && prevReport) {
   imageNew = now.filter((v) => !beforeKeys.has(vulnKey(v))).sort(byVulnSeverity);
 }
 
-let scanLines = ["- Scan report unavailable."];
-if (report) {
-  const vulns = vulnsOf(report);
+const scanSummary = (scan, file) => {
+  if (!scan) return ["- Scan report unavailable."];
+  const vulns = vulnsOf(scan);
   const count = (pred) => vulns.filter(pred).length;
   const hc = (v) => v.Severity === "HIGH" || v.Severity === "CRITICAL";
   const fixable = (v) => Boolean(v.FixedVersion);
-  scanLines = [
+  return [
     `- Fixable HIGH/CRITICAL: **${count((v) => hc(v) && fixable(v))}** (the release is blocked unless this is 0).`,
     `- Known HIGH/CRITICAL with no fix available upstream: ${count((v) => hc(v) && !fixable(v))} ` +
-      `(mostly base-image OS packages; listed in \`trivy-report.json\`).`,
+      `(mostly base-image OS packages; listed in \`${file}\`).`,
     `- All severities: ${["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
       .map((s) => `${s} ${count((v) => v.Severity === s)}`)
       .join(", ")}.`,
-    `- Scanned ${report.CreatedAt ? `at ${report.CreatedAt.slice(0, 16).replace("T", " ")} UTC ` : ""}` +
-      `with Trivy${report.Trivy?.Version ? ` ${report.Trivy.Version}` : ""}, OS and npm packages.`,
+    `- Scanned ${scan.CreatedAt ? `at ${scan.CreatedAt.slice(0, 16).replace("T", " ")} UTC ` : ""}` +
+      `with Trivy${scan.Trivy?.Version ? ` ${scan.Trivy.Version}` : ""}, OS and npm packages.`,
   ];
+};
+const platforms = [{ name: "linux/amd64", scan: report, file: "trivy-report.json" }];
+if (TRIVY_REPORT_ARM64) {
+  platforms.push({ name: "linux/arm64", scan: loadReport(TRIVY_REPORT_ARM64), file: "trivy-report-arm64.json" });
 }
+const scanLines = platforms.flatMap((p) => [`**${p.name}**`, "", ...scanSummary(p.scan, p.file), ""]);
 
 // ── Assemble ─────────────────────────────────────────────────────────────────
 const short = FULL_SHA.slice(0, 7);
@@ -248,8 +257,12 @@ out.push(
 );
 out.push(
   "",
-  `The image is the one built and tested when \`${short}\` merged: it passed CI, the build-time ` +
-    "Trivy scan and the release-time re-scan below. The release only adds the version to its config.",
+  `Platforms: ${platforms.map((p) => p.name).join(", ")}.` +
+    (IMAGE_TAGS.length ? ` Tags: ${IMAGE_TAGS.map((t) => `\`${t}\``).join(", ")}.` : ""),
+  "",
+  `The image was built when \`${short}\` merged. That commit passed CI, which runs on amd64. Each architecture ` +
+    "passed the build-time Trivy scan, the release-time re-scan below and a start-up check. " +
+    "The release only adds the version to the image config.",
   "",
 );
 
@@ -257,7 +270,7 @@ out.push("## Security", "");
 out.push("### Fixed in this release", "");
 if (imageFixed) {
   out.push(
-    `**In the image** — known vulnerabilities in ${prevTag}'s image that this image no longer has ` +
+    `**In the image** — known vulnerabilities in ${prevTag}'s amd64 image that this one no longer has ` +
       "(both scanned with the same data, OS and npm packages):",
     "",
     ...(imageFixed.length
@@ -301,7 +314,7 @@ if (imageFixed) {
     "",
   );
 }
-out.push("### Release scan", "", ...scanLines, "");
+out.push("### Release scan", "", ...scanLines);
 
 out.push("## Changes", "");
 let any = false;
@@ -317,8 +330,12 @@ if (prevTag) out.push(`**Full changelog:** ${repoUrl}/compare/${prevTag}...v${VE
 
 out.push("## Attached files", "");
 out.push("- `RELEASE_NOTES.md` — these notes.");
-out.push("- `sbom.cdx.json` — CycloneDX SBOM of the release image: every OS and npm package it contains.");
-out.push("- `trivy-report.json` — the release-time vulnerability scan of the image, all severities.");
+out.push("- `sbom.cdx.json` — CycloneDX SBOM of the amd64 image: every OS and npm package it contains.");
+out.push("- `trivy-report.json` — the release-time vulnerability scan of the amd64 image, all severities.");
+if (TRIVY_REPORT_ARM64) {
+  out.push("- `sbom-arm64.cdx.json` — the SBOM of the arm64 image.");
+  out.push("- `trivy-report-arm64.json` — the release-time vulnerability scan of the arm64 image.");
+}
 out.push("");
 
 writeFileSync(OUT, out.join("\n"));
