@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { config } from "../config.js";
 import { pool, query } from "../db/client.js";
 import { generateEmbedding, isEmbeddingAvailable, rerankResults } from "../embeddings/client.js";
-import { drainPendingEmbeddings } from "../embeddings/indexer.js";
+import { workQueueOnce } from "../embeddings/queue.js";
 import { lookupEntities, computeEnvelope, emptyEnvelope, generateBoundaryNotice } from "./entities.js";
 import { expandQuery } from "./search-aliases.js";
 import { recognizeEntities, type RecognizedEntity } from "../entities/recognizer.js";
@@ -434,10 +434,9 @@ export function registerSearchTools(mcpServer: McpServer): void {
         const queryText = `search_query: ${expandedQuery}`;
         const embedding = await generateEmbedding(queryText);
 
-        // Opportunistic drain — TEI just confirmed working. Fire-and-forget.
-        drainPendingEmbeddings().catch((err) =>
-          console.warn("[search_context] Pending drain failed:", (err as Error).message)
-        );
+        // TEI just confirmed working: a good moment to work on the index queue.
+        // Not awaited, never rejects.
+        void workQueueOnce();
         const limit = args.limit ?? 5;
         const rerankerEnabled = Boolean(config.rerankerUrl);
         // When reranking is enabled we widen the candidate pool so the
