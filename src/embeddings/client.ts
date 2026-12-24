@@ -35,6 +35,7 @@ export async function generateEmbedding(text: string): Promise<number[]> {
       model: config.embeddingModel,
       input: text.slice(0, 32000),
     }),
+    signal: AbortSignal.timeout(config.embeddingTimeoutMs),
   });
 
   if (!response.ok) {
@@ -64,6 +65,7 @@ export async function generateEmbeddings(texts: string[]): Promise<number[][]> {
       model: config.embeddingModel,
       input: truncated,
     }),
+    signal: AbortSignal.timeout(config.embeddingTimeoutMs),
   });
 
   if (!response.ok) {

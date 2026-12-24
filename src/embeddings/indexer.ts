@@ -1,5 +1,4 @@
 import { query } from "../db/client.js";
-import { generateEmbedding } from "./client.js";
 import { config } from "../config.js";
 import {
   artifactIndexEntry,
@@ -12,18 +11,27 @@ import {
   type NoteSource,
 } from "./text.js";
 import {
-  getPendingEmbeddingsCount,
-  getPendingNonHandoffCount,
+  ENQUEUE_IF_ABSENT,
+  UPSERT_INDEX_ROW,
+  embedEntry,
   isTeiConnectivityError,
+  type QueuedContentType,
 } from "./queue.js";
 
 // Re-export for existing consumers
 export { extractHandoffText, chunkText } from "./text.js";
-export { hasPendingEmbedding, getPendingEmbeddingsCount } from "./queue.js";
+export {
+  drainPendingEmbeddings,
+  getPendingEmbeddingsCount,
+  hasPendingEmbedding,
+  isHandoffIndexed,
+} from "./queue.js";
+export type { DrainOptions, DrainResult } from "./queue.js";
 
-function toPgVector(embedding: number[]): string {
-  return `[${embedding.join(",")}]`;
-}
+/**
+ * The bulk reindex behind scripts/reindex.ts. The server does not index items
+ * through this module: a save queues the item, and queue.ts works on the queue.
+ */
 
 /**
  * Insert a pending embedding entry for later drain. Best-effort — tolerates missing table/DB.
@@ -31,16 +39,11 @@ function toPgVector(embedding: number[]): string {
  * queued) and false when the insert itself failed. Never throws.
  */
 async function enqueuePending(
-  contentType: "handoff" | "task" | "note" | "artifact",
+  contentType: QueuedContentType,
   contentId: string
 ): Promise<boolean> {
   try {
-    await query(
-      `INSERT INTO pending_embeddings (content_type, content_id)
-       VALUES ($1, $2)
-       ON CONFLICT (content_type, content_id) DO NOTHING`,
-      [contentType, contentId]
-    );
+    await query(ENQUEUE_IF_ABSENT, [contentType, contentId]);
     console.log(`[indexer] Queued pending embedding: ${contentType} ${contentId}`);
     return true;
   } catch (err) {
@@ -53,8 +56,8 @@ async function enqueuePending(
 
 /**
  * What a single-item index call did: embedded the item, queued it in pending_embeddings
- * after a connectivity error, or neither (the enqueue failed too). Server call sites
- * ignore this; the bulk indexAll* functions count it.
+ * after a connectivity error, or neither (the enqueue failed too). The bulk indexAll*
+ * functions count it.
  */
 export type IndexOutcome = "indexed" | "queued" | "lost";
 
@@ -65,25 +68,12 @@ export async function indexContent(
   text: string,
   metadata: Record<string, unknown> = {}
 ): Promise<void> {
-  // Prepend nomic search_document prefix for indexing
-  const prefixedText = `search_document: ${text}`;
-  const embedding = await generateEmbedding(prefixedText);
-
-  await query(
-    `INSERT INTO embeddings (content_type, content_id, content_text, embedding, metadata)
-     VALUES ($1, $2, $3, $4::vector, $5::jsonb)
-     ON CONFLICT (content_type, content_id) DO UPDATE SET
-       content_text = EXCLUDED.content_text,
-       embedding = EXCLUDED.embedding,
-       metadata = EXCLUDED.metadata,
-       updated_at = now()`,
-    [contentType, contentId, text, toPgVector(embedding), JSON.stringify(metadata)]
-  );
+  await query(UPSERT_INDEX_ROW, await embedEntry(contentType, { contentId, text, metadata }));
 }
 
 // ── Handoff indexing ──────────────────────────────────────────
 
-/** Raw handoff indexing — throws on failure. Used by drain path to avoid re-enqueueing. */
+/** Raw handoff indexing — throws on failure. */
 async function indexHandoffRaw(
   filename: string,
   handoff: Record<string, unknown>
@@ -118,7 +108,7 @@ export async function indexHandoff(
   }
 }
 
-/** Raw task indexing — throws on failure. Used by drain path to avoid re-enqueueing. */
+/** Raw task indexing — throws on failure. */
 async function indexTaskRaw(
   id: string,
   title: string,
@@ -140,7 +130,7 @@ async function indexTaskRaw(
   await indexContent("task", contentId, text, metadata);
 }
 
-/** Raw note indexing — throws on failure. Used by drain path to avoid re-enqueueing. */
+/** Raw note indexing — throws on failure. */
 async function indexNoteRaw(id: string, note: NoteSource): Promise<void> {
   const { contentId, text, metadata } = noteIndexEntry(id, note);
   await indexContent("note", contentId, text, metadata);
@@ -159,7 +149,7 @@ export async function indexNote(id: string, note: NoteSource): Promise<IndexOutc
   }
 }
 
-/** Raw artifact indexing — throws on failure. Used by drain path to avoid re-enqueueing. */
+/** Raw artifact indexing — throws on failure. */
 async function indexArtifactRaw(id: string, artifact: ArtifactSource): Promise<void> {
   const { contentId, text, metadata } = artifactIndexEntry(id, artifact);
   if (!text.trim()) return;
@@ -380,254 +370,4 @@ export async function indexAllArtifacts(): Promise<IndexAllResult> {
   }
 
   return counts;
-}
-
-// ── Pending queue drain ───────────────────────────────────────
-
-interface PendingRow {
-  id: number;
-  content_type: "handoff" | "task" | "note" | "artifact";
-  content_id: string;
-}
-
-export interface DrainOptions {
-  /**
-   * Leave handoff rows alone: they are excluded in the select, so they are neither read,
-   * re-embedded nor deleted, and do not use up the batch. `remaining` then counts
-   * non-handoff rows only. For callers whose DATA_DIR may not be the deployment's
-   * (scripts/reindex.ts); the server's own drains use the default.
-   */
-  skipHandoffs?: boolean;
-}
-
-export interface DrainResult {
-  /** Rows re-embedded and removed from the queue. */
-  processed: number;
-  /** Rows still queued after this pass (non-handoff rows only under `skipHandoffs`). */
-  remaining: number;
-  /** Rows that were not embedded this pass, drops included. */
-  errors: number;
-  /**
-   * Rows deleted without being embedded because there is nothing to embed: the source
-   * file or row no longer exists (or the content_type is unsupported). Counted in
-   * `errors` too, so `errors - dropped` is the number of rows that failed and stay queued.
-   */
-  dropped: number;
-  /** The rows that failed to embed and stay queued (retry_count bumped), with the error. */
-  failures: Array<{ content_type: string; content_id: string; error: string }>;
-  /** Set when the queue itself could not be read (table missing, database unavailable). */
-  select_error?: string;
-}
-
-/**
- * Process queued pending embeddings in FIFO order, re-embedding and removing each on success.
- * On a single failure, stops draining (TEI likely went back down) and bumps retry_count / last_error.
- * Returns counts of processed, remaining, errors and dropped rows observed this pass.
- */
-export async function drainPendingEmbeddings(
-  batchSize = 20,
-  opts: DrainOptions = {}
-): Promise<DrainResult> {
-  const skipHandoffs = opts.skipHandoffs === true;
-  let pendingRows: PendingRow[];
-  try {
-    const result = await query<PendingRow>(
-      `SELECT id, content_type, content_id
-       FROM pending_embeddings
-       ${skipHandoffs ? "WHERE content_type <> 'handoff'" : ""}
-       ORDER BY created_at ASC
-       LIMIT $1`,
-      [batchSize]
-    );
-    pendingRows = result.rows;
-  } catch (err) {
-    // Table doesn't exist yet or DB unavailable — nothing to drain.
-    return {
-      processed: 0,
-      remaining: 0,
-      errors: 0,
-      dropped: 0,
-      failures: [],
-      select_error: (err as Error).message ?? "unknown error",
-    };
-  }
-
-  if (pendingRows.length === 0) {
-    const remaining = skipHandoffs ? await getPendingNonHandoffCount() : 0;
-    return { processed: 0, remaining, errors: 0, dropped: 0, failures: [] };
-  }
-
-  const { readFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-
-  let processed = 0;
-  let errors = 0;
-  let dropped = 0;
-  const failures: DrainResult["failures"] = [];
-  let stop = false;
-
-  for (const row of pendingRows) {
-    if (stop) break;
-    try {
-      if (row.content_type === "handoff") {
-        const path = join(config.dataDir, "handoffs", row.content_id);
-        let handoff: Record<string, unknown>;
-        try {
-          const raw = await readFile(path, "utf-8");
-          handoff = JSON.parse(raw);
-        } catch (fsErr) {
-          // Source file is gone — drop from queue, count as error, keep draining.
-          await query(`DELETE FROM pending_embeddings WHERE id = $1`, [row.id]);
-          errors++;
-          dropped++;
-          console.warn(
-            `[indexer] Dropped pending handoff ${row.content_id} — source missing: ${(fsErr as Error).message}`
-          );
-          continue;
-        }
-        await indexHandoffRaw(row.content_id, handoff);
-      } else if (row.content_type === "task") {
-        const taskResult = await query<{
-          id: string;
-          title: string;
-          context: string | null;
-          scope: string;
-          tags: string[];
-          status: string;
-          created_at: Date;
-        }>(
-          `SELECT id, title, context, scope, tags, status, created_at
-           FROM tasks WHERE id = $1`,
-          [row.content_id]
-        );
-        const task = taskResult.rows[0];
-        if (!task) {
-          await query(`DELETE FROM pending_embeddings WHERE id = $1`, [row.id]);
-          errors++;
-          dropped++;
-          console.warn(
-            `[indexer] Dropped pending task ${row.content_id} — source missing`
-          );
-          continue;
-        }
-        await indexTaskRaw(
-          task.id,
-          task.title,
-          task.context,
-          task.scope,
-          task.tags,
-          task.status,
-          task.created_at
-        );
-      } else if (row.content_type === "note") {
-        const noteResult = await query<{
-          id: string;
-          title: string;
-          content: string;
-          domain: string | null;
-          tags: string[];
-          scope: string;
-          created_at: string;
-        }>(
-          `SELECT id, title, content, domain, tags, scope, created_at
-           FROM notes WHERE id = $1`,
-          [row.content_id]
-        );
-        const note = noteResult.rows[0];
-        if (!note) {
-          await query(`DELETE FROM pending_embeddings WHERE id = $1`, [row.id]);
-          errors++;
-          dropped++;
-          console.warn(
-            `[indexer] Dropped pending note ${row.content_id} — source missing`
-          );
-          continue;
-        }
-        await indexNoteRaw(note.id, {
-          title: note.title,
-          content: note.content,
-          domain: note.domain,
-          tags: note.tags,
-          scope: note.scope,
-          created_at: note.created_at,
-        });
-      } else if (row.content_type === "artifact") {
-        const artifactResult = await query<{
-          id: string;
-          title: string;
-          content: string | null;
-          artifact_type: string;
-          tags: string[];
-          status: string;
-          scope: string;
-          created_at: string;
-        }>(
-          `SELECT id, title, content, artifact_type, tags, status, scope, created_at
-           FROM artifacts WHERE id = $1`,
-          [row.content_id]
-        );
-        const artifact = artifactResult.rows[0];
-        if (!artifact) {
-          await query(`DELETE FROM pending_embeddings WHERE id = $1`, [row.id]);
-          errors++;
-          dropped++;
-          console.warn(
-            `[indexer] Dropped pending artifact ${row.content_id} — source missing`
-          );
-          continue;
-        }
-        await indexArtifactRaw(artifact.id, {
-          title: artifact.title,
-          content: artifact.content,
-          artifact_type: artifact.artifact_type,
-          tags: artifact.tags,
-          status: artifact.status,
-          scope: artifact.scope,
-          created_at: artifact.created_at,
-        });
-      } else {
-        // Unknown content_type — drop and move on so the queue can drain.
-        await query(`DELETE FROM pending_embeddings WHERE id = $1`, [row.id]);
-        errors++;
-        dropped++;
-        console.warn(
-          `[indexer] Dropped pending ${row.content_type} ${row.content_id} — unsupported content_type`
-        );
-        continue;
-      }
-
-      await query(`DELETE FROM pending_embeddings WHERE id = $1`, [row.id]);
-      processed++;
-    } catch (err) {
-      errors++;
-      const message = (err as Error).message ?? "unknown error";
-      failures.push({ content_type: row.content_type, content_id: row.content_id, error: message });
-      try {
-        await query(
-          `UPDATE pending_embeddings
-           SET retry_count = retry_count + 1, last_error = $1
-           WHERE id = $2`,
-          [message.slice(0, 1000), row.id]
-        );
-      } catch {
-        // best-effort
-      }
-      // If TEI connectivity failed, stop — no point hammering it this cycle.
-      if (isTeiConnectivityError(err)) {
-        stop = true;
-      }
-    }
-  }
-
-  let remaining: number;
-  if (skipHandoffs) {
-    remaining = await getPendingNonHandoffCount();
-  } else {
-    const count = await getPendingEmbeddingsCount();
-    if (count === null) {
-      console.warn("[indexer] Could not count pending embeddings, reporting remaining=0");
-    }
-    remaining = count ?? 0;
-  }
-  return { processed, remaining, errors, dropped, failures };
 }

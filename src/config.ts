@@ -79,6 +79,13 @@ export const config = {
   embeddingUrl: process.env.EMBEDDING_URL ?? "http://embeddings:80",
   embeddingModel: process.env.EMBEDDING_MODEL ?? "nomic-ai/nomic-embed-text-v2-moe",
   embeddingDimensions: parseInt(process.env.EMBEDDING_DIMENSIONS ?? "768", 10),
+  // Abort budget for a single embedding call. An indexing call that runs out of
+  // it leaves its item queued; a search returns an error. Invalid or
+  // non-positive values use the default.
+  embeddingTimeoutMs: (function () {
+    const v = parseInt(process.env.EMBEDDING_TIMEOUT_MS ?? "30000", 10);
+    return Number.isFinite(v) && v > 0 ? v : 30000;
+  })(),
   entitySeedPath: process.env.ENTITY_SEED_PATH ?? "./data/entities.seed.json",
   searchAliasPath: process.env.SEARCH_ALIAS_PATH ?? "./data/search-aliases.json",
   rerankerUrl: process.env.RERANKER_URL ?? null,
