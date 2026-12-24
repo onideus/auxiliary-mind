@@ -12,7 +12,7 @@ import {
   updateArtifactInTx,
 } from "../artifacts/store.js";
 import type { ArtifactPatch, ArtifactRow, ArtifactWriteConflict } from "../artifacts/store.js";
-import { indexArtifact } from "../embeddings/indexer.js";
+import { enqueueEmbeddingInTx, processQueued } from "../embeddings/queue.js";
 import { applyEdits } from "./note-edits.js";
 
 function formatArtifact(row: ArtifactRow) {
@@ -283,17 +283,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         );
         if (!result.ok) return writeConflictResponse(result.conflict, "");
         const { row } = result.value;
-        indexArtifact(row.id, {
-          title: row.title,
-          content: row.content,
-          artifact_type: row.artifact_type,
-          tags: row.tags,
-          status: row.status,
-          scope: row.scope,
-          created_at: row.created_at,
-        }).catch((err) =>
-          console.warn("[create_artifact] Background indexing failed:", (err as Error).message)
-        );
+        void processQueued("artifact", row.id);
         return jsonResponse({
           id: row.id,
           title: row.title,
@@ -568,17 +558,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           args.tags !== undefined ||
           args.artifact_type !== undefined;
         if (contentChanged) {
-          indexArtifact(row.id, {
-            title: row.title,
-            content: row.content,
-            artifact_type: row.artifact_type,
-            tags: row.tags,
-            status: row.status,
-            scope: row.scope,
-            created_at: row.created_at,
-          }).catch((err) =>
-            console.warn("[update_artifact] Background indexing failed:", (err as Error).message)
-          );
+          void processQueued("artifact", row.id);
         }
 
         return jsonResponse(formatArtifact(row));
@@ -755,6 +735,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
               args.id,
             ]
           );
+          await enqueueEmbeddingInTx(client, "artifact", upd.rows[0].id);
           await appendChange(client, "artifact", args.id, "update");
           return {
             kind: "ok",
@@ -772,17 +753,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
 
       const { row, changed, previousHash, replacements } = outcome;
       if (changed) {
-        indexArtifact(row.id, {
-          title: row.title,
-          content: row.content,
-          artifact_type: row.artifact_type,
-          tags: row.tags,
-          status: row.status,
-          scope: row.scope,
-          created_at: row.created_at,
-        }).catch((err) =>
-          console.warn("[edit_artifact] Background indexing failed:", (err as Error).message)
-        );
+        void processQueued("artifact", row.id);
       }
 
       const content = row.content ?? "";

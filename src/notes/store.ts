@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg";
 import { appendChange } from "../db/changes.js";
 import { config } from "../config.js";
+import { removeFromIndexInTx } from "../embeddings/queue.js";
 
 /**
  * Shared note write path.
@@ -17,11 +18,13 @@ import { config } from "../config.js";
  *     raw SQL, so nothing here needs to remember to write history.
  *   - This module owns row locking, preconditions (expected_version,
  *     expected_status, base_updated_at), lifecycle validation, the
- *     change-log row, the `app.changed_via` GUC the trigger records, and
- *     history retention.
+ *     change-log row, the `app.changed_via` GUC the trigger records,
+ *     history retention, and taking a deleted note out of the search index
+ *     and its queue.
  *   - Callers own the transaction (`withTransaction` for MCP, the dedupe
- *     claim transaction for sync) and all post-commit side effects
- *     (embedding re-index, entity extraction, response shaping).
+ *     claim transaction for sync), the index queue row of a save (written in
+ *     that transaction), and all post-commit side effects (indexing the
+ *     queued note, entity extraction, response shaping).
  *
  * Every helper takes the caller's PoolClient and MUST be called inside an
  * open transaction: SELECT ... FOR UPDATE and set_config(..., is_local=true)
@@ -589,6 +592,7 @@ export async function deleteNoteInTx(
   }
 
   await client.query("DELETE FROM notes WHERE id = $1", [id]);
+  await removeFromIndexInTx(client, "note", deleted.id);
   const change = await appendChange(client, "note", id, "delete");
   return { deleted, relinked, seq: change.seq };
 }

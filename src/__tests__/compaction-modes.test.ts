@@ -6,11 +6,13 @@ import { join } from "node:path";
  * COMPACTION_MODE behaviour tests.
  *
  * These exercise the seam between the compaction decision and the filesystem,
- * so they stub the two external dependencies rather than requiring them:
+ * so they stub the external dependencies rather than requiring them:
  *
  *  - hasPendingEmbedding (Postgres): returns false so the pending-embedding
  *    gate never masks the behaviour under test. Its conservative
  *    fail-closed-to-true semantics are asserted elsewhere.
+ *  - isHandoffIndexed (Postgres): returns true, for the same reason. The case
+ *    of a file that is not indexed is in index-queue.test.ts.
  *  - db/client query (Postgres): retention pruning best-effort deletes
  *    embedding rows; no-op here.
  *
@@ -22,7 +24,7 @@ import { join } from "node:path";
 
 vi.mock("../embeddings/indexer.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../embeddings/indexer.js")>();
-  return { ...actual, hasPendingEmbedding: async () => false };
+  return { ...actual, hasPendingEmbedding: async () => false, isHandoffIndexed: async () => true };
 });
 
 vi.mock("../db/client.js", () => ({

@@ -3,7 +3,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTool, strReplaceNoteAdapter } from "./tool-aliases.js";
 import { pool, query } from "../db/client.js";
 import { withTransaction } from "../db/changes.js";
-import { indexNote } from "../embeddings/indexer.js";
+import {
+  enqueueEmbeddingInTx,
+  processQueued,
+  removeIndexRowBestEffort,
+} from "../embeddings/queue.js";
 import { config } from "../config.js";
 import { extractAndStore } from "../entities/pipeline.js";
 import { appendWithNewline, applyEdits, type ContentEdit } from "./note-edits.js";
@@ -92,22 +96,6 @@ function snapshotTime(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : value;
-}
-
-/** The embedding indexer takes ISO strings; node-postgres returns Dates. */
-function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : value;
-}
-
-function indexPayload(row: NoteRow) {
-  return {
-    title: row.title,
-    content: row.content,
-    domain: row.domain,
-    tags: row.tags,
-    scope: row.scope,
-    created_at: toIso(row.created_at),
-  };
 }
 
 function jsonResponse(data: unknown) {
@@ -250,8 +238,8 @@ type ContentEditOutcome =
  * content from it, and write it through updateNoteInTx in the same
  * transaction — so these tools get update_note's version history
  * (changed_via = the tool name), true-no-op semantics, change-log row, and
- * history retention. Post-commit re-index + entity extraction mirror
- * update_note. The response is compact — no `content` echo.
+ * history retention. The index queue row, the indexing after the commit and
+ * entity extraction mirror update_note. The response is compact — no `content` echo.
  */
 async function editNoteContent(
   id: string,
@@ -286,6 +274,7 @@ async function editNoteContent(
       { expectedVersion: current.version, via }
     );
     if (!write.ok) return { kind: "conflict", conflict: write.conflict };
+    if (write.value.changed) await enqueueEmbeddingInTx(client, "note", write.value.row.id);
     return {
       kind: "updated",
       row: write.value.row,
@@ -310,9 +299,7 @@ async function editNoteContent(
 
   const { row, changed, replacements } = outcome;
   if (changed) {
-    indexNote(row.id, indexPayload(row)).catch((err) =>
-      console.warn(`[${via}] Background indexing failed:`, (err as Error).message)
-    );
+    void processQueued("note", row.id);
     if (config.entityExtractionEnabled && config.entityExtractionAsync) {
       const noteText = [row.title, row.content].filter(Boolean).join("\n");
       extractAndStore("note", row.id, noteText).catch((err) =>
@@ -373,8 +360,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
       }
 
       try {
-        const { row } = await withTransaction((client) =>
-          insertNoteInTx(client, {
+        const { row } = await withTransaction(async (client) => {
+          const inserted = await insertNoteInTx(client, {
             title: args.title,
             content: args.content,
             scope: args.scope,
@@ -384,11 +371,11 @@ export function registerNoteTools(mcpServer: McpServer): void {
             related_task_ids: args.related_task_ids ?? [],
             provenance: args.provenance ?? null,
             valid_until: validUntil,
-          })
-        );
-        indexNote(row.id, indexPayload(row)).catch((err) =>
-          console.warn("[create_note] Background indexing failed:", (err as Error).message)
-        );
+          });
+          await enqueueEmbeddingInTx(client, "note", inserted.row.id);
+          return inserted;
+        });
+        void processQueued("note", row.id);
         if (config.entityExtractionEnabled && config.entityExtractionAsync) {
           const noteText = [row.title, row.content].filter(Boolean).join("\n");
           extractAndStore("note", row.id, noteText).catch((err) =>
@@ -774,13 +761,23 @@ export function registerNoteTools(mcpServer: McpServer): void {
         return errorResponse("No updates provided", "VALIDATION_ERROR");
       }
 
+      const indexedFieldTouched =
+        args.title !== undefined ||
+        args.content !== undefined ||
+        args.domain !== undefined ||
+        args.tags !== undefined;
+
       try {
-        const result = await withTransaction((client) =>
-          updateNoteInTx(client, args.id, patch, {
+        const result = await withTransaction(async (client) => {
+          const write = await updateNoteInTx(client, args.id, patch, {
             expectedVersion: args.expected_version,
             via: "update_note",
-          })
-        );
+          });
+          if (write.ok && write.value.changed && indexedFieldTouched) {
+            await enqueueEmbeddingInTx(client, "note", write.value.row.id);
+          }
+          return write;
+        });
 
         if (!result.ok) {
           return conflictResponse(result.conflict, args.id);
@@ -789,15 +786,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
 
         // Re-index and re-extract only when something actually changed AND
         // one of the indexed fields was part of the patch.
-        const indexedFieldTouched =
-          args.title !== undefined ||
-          args.content !== undefined ||
-          args.domain !== undefined ||
-          args.tags !== undefined;
         if (changed && indexedFieldTouched) {
-          indexNote(row.id, indexPayload(row)).catch((err) =>
-            console.warn("[update_note] Background indexing failed:", (err as Error).message)
-          );
+          void processQueued("note", row.id);
           if (config.entityExtractionEnabled && config.entityExtractionAsync) {
             const noteText = [row.title, row.content].filter(Boolean).join("\n");
             extractAndStore("note", row.id, noteText).catch((err) =>
@@ -917,19 +907,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           return errorResponse(`Note not found: ${args.id}`, "NOT_FOUND");
         }
 
-        // Remove from embeddings index — fire-and-forget, but awaited briefly
-        // so typical callers see a clean state. Errors are logged, not thrown.
-        try {
-          await query(
-            "DELETE FROM embeddings WHERE content_type = 'note' AND content_id = $1",
-            [args.id]
-          );
-        } catch (err) {
-          console.warn(
-            "[delete_note] Failed to remove embedding:",
-            (err as Error).message
-          );
-        }
+        await removeIndexRowBestEffort("note", outcome.deleted.id);
 
         return jsonResponse({
           deleted: true,

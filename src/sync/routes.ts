@@ -7,6 +7,11 @@ import { withTransaction, appendChange } from "../db/changes.js";
 import type { EntityType } from "../db/changes.js";
 import { baseUpdatedAtIsStale } from "../db/updated-at.js";
 import {
+  enqueueEmbeddingInTx,
+  removeFromIndexInTx,
+  removeIndexRowBestEffort,
+} from "../embeddings/queue.js";
+import {
   artifactConflictCode,
   deleteArtifactInTx,
   insertArtifactInTx,
@@ -97,10 +102,15 @@ import { HANDOFFS_DIR } from "../tools/handoff.js";
  * affected predecessors are returned as `relinked` with fresh snapshots, and
  * each one also has its own change-log row so pullers re-snapshot it.
  *
- * Note inserts and content edits enqueue a `pending_embeddings` row inside
- * the push transaction (no embedding-server call on the push path); the
- * existing drain embeds the note later. A pushed note delete removes the
- * note's embedding best-effort after commit, matching the MCP delete tool.
+ * Search index. A push that changes the indexed text of a task, note or
+ * artifact writes its `pending_embeddings` row inside the push transaction, by
+ * the same rules as the MCP tools: every insert; every applied task update; a
+ * note update that changed title, content, domain or tags; an artifact update
+ * that carries title, content, tags or artifact_type. The push does not call
+ * the embedding server; the next round of queue work (server startup, the next
+ * search_context) indexes the item. A pushed delete removes the queue row and
+ * then the index row in the same transaction, and the index row once more,
+ * best effort, after the commit (src/embeddings/queue.ts).
  */
 
 // ── Snapshot loaders ─────────────────────────────────────────────────
@@ -282,6 +292,7 @@ async function applyTaskOp(
         payload.due_date ?? null,
       ]
     );
+    await enqueueEmbeddingInTx(client, "task", String(res.rows[0].id));
     const change = await appendChange(client, "task", op.entity_id, "insert");
     return { status: "applied" as const, snapshot: res.rows[0], seq: change.seq };
   }
@@ -295,6 +306,7 @@ async function applyTaskOp(
     // time is cheap). Acceptable under Phase 1a's single-tenant deployment
     // model. Multi-tenant deployments should add a lookup+skip here before
     // relaxing the trust boundary.
+    await removeFromIndexInTx(client, "task", op.entity_id);
     const change = await appendChange(client, "task", op.entity_id, "delete");
     return { status: "applied" as const, snapshot: null, seq: change.seq };
   }
@@ -376,6 +388,8 @@ async function applyTaskOp(
       conflict: { reason: "STATUS_CONFLICT", current: reread.rows[0] ?? null },
     };
   }
+  // No row: a concurrent delete won, and there is nothing to index.
+  if (upd.rows.length > 0) await enqueueEmbeddingInTx(client, "task", String(upd.rows[0].id));
   const change = await appendChange(client, "task", op.entity_id, "update");
   return { status: "applied" as const, snapshot: upd.rows[0], seq: change.seq };
 }
@@ -442,24 +456,6 @@ function noteConflict(conflict: NoteWriteConflict): ApplyResult {
   return { status: "conflict" as const, snapshot: null, conflict: result };
 }
 
-/**
- * Queue a note for (re-)embedding inside the push transaction. There is no
- * embedding-server call on the push path and nothing the client can observe;
- * the existing pending_embeddings drain (server startup, next search_context,
- * or an operator `npm run reindex`) embeds the note. Without this a note
- * written from a sync client would never be embedded at all. ON CONFLICT DO
- * NOTHING keeps the queue to one row per note however many edits land before
- * a drain.
- */
-async function enqueueNoteEmbedding(client: PoolClient, noteId: string): Promise<void> {
-  await client.query(
-    `INSERT INTO pending_embeddings (content_type, content_id)
-     VALUES ('note', $1)
-     ON CONFLICT (content_type, content_id) DO NOTHING`,
-    [noteId]
-  );
-}
-
 async function applyNoteOp(op: NormalisedOp, client: PoolClient): Promise<ApplyResult> {
   // entity_id (and a supersede's superseded_by) were lowercased by
   // canonicaliseOp before the claim; the store keys its row lookups on
@@ -481,7 +477,7 @@ async function applyNoteOp(op: NormalisedOp, client: PoolClient): Promise<ApplyR
         valid_until: normaliseValidUntil(payload.valid_until) ?? null,
       };
       const { row, seq } = await insertNoteInTx(client, fields, { id: noteId });
-      await enqueueNoteEmbedding(client, row.id);
+      await enqueueEmbeddingInTx(client, "note", row.id);
       return { status: "applied" as const, snapshot: noteSnapshot(row), seq };
     }
 
@@ -507,7 +503,7 @@ async function applyNoteOp(op: NormalisedOp, client: PoolClient): Promise<ApplyR
         payload.domain !== undefined ||
         payload.tags !== undefined;
       if (changed && touchedEmbeddedText) {
-        await enqueueNoteEmbedding(client, row.id);
+        await enqueueEmbeddingInTx(client, "note", row.id);
       }
       return { status: "applied" as const, snapshot: noteSnapshot(row), seq };
     }
@@ -985,25 +981,6 @@ async function readBodyWithCap(
 }
 
 /**
- * Best-effort removal of a deleted note's embedding after the delete has
- * committed. Mirrors the MCP delete_note tool. Never throws: the response must
- * not wait on, or fail because of, index housekeeping.
- */
-async function removeNoteEmbedding(entityId: string): Promise<void> {
-  try {
-    await query(
-      "DELETE FROM embeddings WHERE content_type = 'note' AND content_id = $1",
-      [entityId]
-    );
-  } catch (err) {
-    console.warn(
-      "[sync] Failed to remove embedding for deleted note:",
-      (err as Error).message
-    );
-  }
-}
-
-/**
  * Register /sync/* routes on the app. All routes sit behind
  * syncAuthMiddleware; the MCP transport has its own upstream auth path.
  */
@@ -1204,11 +1181,10 @@ export function registerSyncRoutes(app: Hono): void {
           snapshot: outcome.snapshot,
           ...(outcome.relinked ? { relinked: outcome.relinked } : {}),
         });
-        if (op.entity_type === "note" && op.op === "delete") {
-          // Post-commit parity with the MCP delete_note tool: drop the note's
-          // embedding. Best-effort - the delete is already committed, and
-          // search_context's note filter ignores orphaned embeddings anyway.
-          await removeNoteEmbedding(op.entity_id);
+        if (op.op === "delete") {
+          // The delete removed the index row in its transaction. Once more, in
+          // case a bulk reindex wrote it in between. entity_id is canonical.
+          await removeIndexRowBestEffort(op.entity_type, op.entity_id);
         }
       } else if (outcome.status === "dedup") {
         results.push({ ...base, status: "dedup", seq: outcome.seq });
