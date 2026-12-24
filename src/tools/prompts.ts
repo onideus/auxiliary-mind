@@ -16,7 +16,7 @@ export function registerPrompts(server: McpServer): void {
               "Starting a new session. Complete these steps before responding:",
               "",
               "1. Call get_latest_handoff to load current state. Read tone_notes before proceeding.",
-              "2. Review task_summary for critical items and due dates.",
+              "2. Review task_summary for critical items, overdue tasks and due dates.",
               args.topic
                 ? `3. Call search_notes with query "${args.topic}" to load relevant prior decisions.`
                 : "3. If a topic emerges, call search_notes before making recommendations.",

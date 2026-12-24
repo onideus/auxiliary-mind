@@ -320,11 +320,10 @@ describe("get_handoff", () => {
     // stored_at_local is null when the handoff has no timezone (this fixture
     // doesn't set one); the timezone-bearing case is covered below.
     expect(result.stored_at_local).toBeNull();
-    // task_summary shape is dynamic (Postgres) or fallback (handoff arrays);
-    // both expose the three numeric counts.
-    expect(typeof result.task_summary.open_count).toBe("number");
-    expect(typeof result.task_summary.blocked_count).toBe("number");
-    expect(typeof result.task_summary.completed_count).toBe("number");
+    // This suite runs without Postgres, so the task counts are unknown. The
+    // stored handoff was sent with a task array; it is not used instead.
+    expect(result.task_summary).toBeNull();
+    expect(result.task_summary_available).toBe(false);
   });
 
   it("applies scope filtering and reports filtered_fields", async () => {

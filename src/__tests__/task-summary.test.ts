@@ -7,11 +7,11 @@ import { join } from "node:path";
 /**
  * task_summary integration tests (src/tools/task-summary.ts).
  *
- * computeDynamicTaskSummary builds the enriched task_summary that
- * get_latest_handoff / get_handoff attach to their responses when Postgres
- * is available. When it returns null (Postgres down / query failure), the
- * handoff tools fall back to counts derived from the handoff's own tasks
- * arrays — so the three numeric count fields are always present.
+ * computeDynamicTaskSummary builds the task_summary that the four handoff
+ * tools attach to their responses when Postgres is available. When it returns
+ * null (Postgres down / query failure), the tools report task_summary: null
+ * and task_summary_available: false — never zero counts. That side is covered
+ * by server.test.ts, handoff-nav.test.ts and database-unavailable.test.ts.
  *
  * Requires a running PostgreSQL instance. See tasks.test.ts for setup.
  * If Postgres is not available, the gated suite is skipped gracefully
@@ -185,6 +185,11 @@ describe.skipIf(!pgAvailable)("Task Summary", () => {
       expect(ts.due_this_week).toEqual([]);
       expect(ts.recently_completed).toEqual([]);
       expect(ts.blocked_items).toEqual([]);
+      expect(ts.overdue).toEqual([]);
+      expect(ts.overdue_count).toBe(0);
+      expect(ts.as_of_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(ts.as_of_timezone).toBe("UTC");
+      expect(result.task_summary_available).toBe(true);
     });
   });
 
@@ -390,13 +395,187 @@ describe.skipIf(!pgAvailable)("Task Summary", () => {
     });
   });
 
+  describe("due and overdue dates", () => {
+    // UTC+14 and UTC-12: their dates always differ, at any time of day.
+    const EAST = "Pacific/Kiritimati";
+    const WEST = "Etc/GMT+12";
+
+    const todayIn = (timeZone: string): string =>
+      new Intl.DateTimeFormat("en-CA", { timeZone }).format(new Date());
+
+    const addDays = (date: string, days: number): string =>
+      new Date(Date.parse(`${date}T00:00:00Z`) + days * 24 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 10);
+
+    const ids = (items: Array<{ id: string }>): string[] => items.map((i) => i.id);
+
+    /**
+     * Run an attempt that depends on today's date in the given zones. If one
+     * of those dates changed while it ran, run the whole attempt once more
+     * with the new dates; the result of the first run is then discarded.
+     */
+    async function withStableDates<T>(
+      zones: string[],
+      attempt: (today: Record<string, string>) => Promise<T>
+    ): Promise<T> {
+      const dates = () => Object.fromEntries(zones.map((z) => [z, todayIn(z)]));
+      const before = dates();
+      const result = await attempt(before);
+      const after = dates();
+      return zones.every((z) => before[z] === after[z]) ? result : attempt(after);
+    }
+
+    const createDue = (title: string, due_date: string) =>
+      callTool("create_task", { title, scope: "work", due_date });
+
+    /** Store a handoff in this timezone and return the summary it reports. */
+    async function summaryIn(timezone: string) {
+      await callTool("create_handoff", { tone_notes: "due date test", timezone });
+      return (await callTool("get_latest_handoff", {})).task_summary;
+    }
+
+    it("due_this_week runs from today through seven days ahead, and overdue is everything before", async () => {
+      const r = await withStableDates(["UTC"], async (today) => {
+        const before = await summaryIn("UTC");
+        const inSeven = await createDue("Due in seven days", addDays(today.UTC, 7));
+        const inEight = await createDue("Due in eight days", addDays(today.UTC, 8));
+        const dueToday = await createDue("Due today", today.UTC);
+        const dueTodayToo = await createDue("Due today, created later", today.UTC);
+        const yesterday = await createDue("Due yesterday", addDays(today.UTC, -1));
+        const after = await summaryIn("UTC");
+        return { today, before, after, inSeven, inEight, dueToday, dueTodayToo, yesterday };
+      });
+
+      const due = ids(r.after.due_this_week);
+      const overdue = ids(r.after.overdue);
+      expect(r.after.as_of_date).toBe(r.today.UTC);
+      expect(r.after.as_of_timezone).toBe("UTC");
+
+      expect(due).toContain(r.dueToday.id);
+      expect(due).toContain(r.inSeven.id);
+      // Ordered by due date, then by creation time.
+      expect(due.indexOf(r.dueToday.id)).toBeLessThan(due.indexOf(r.dueTodayToo.id));
+      expect(due.indexOf(r.dueTodayToo.id)).toBeLessThan(due.indexOf(r.inSeven.id));
+
+      expect(overdue).toContain(r.yesterday.id);
+      expect(due).not.toContain(r.yesterday.id);
+      for (const task of [r.dueToday, r.dueTodayToo, r.inSeven]) {
+        expect(overdue).not.toContain(task.id);
+      }
+      expect(due).not.toContain(r.inEight.id);
+      expect(overdue).not.toContain(r.inEight.id);
+
+      // An earlier test leaves an overdue task behind, so compare readings.
+      expect(r.after.overdue_count).toBe(r.before.overdue_count + 1);
+      const item = r.after.overdue.find((i: any) => i.id === r.yesterday.id);
+      expect(Object.keys(item).sort()).toEqual(["due_date", "id", "title"]);
+    });
+
+    it("all four tools take today from the timezone of the handoff they return", async () => {
+      const r = await withStableDates([EAST, WEST], async (today) => {
+        const earlier = [today[EAST], today[WEST]].sort()[0];
+        const task = await createDue("Due on the earlier of two dates", earlier);
+        const responses: Array<{ label: string; zone: string; response: any }> = [];
+        for (const [zone, other] of [[EAST, WEST], [WEST, EAST]]) {
+          const add = (tool: string, expectedZone: string, response: any) =>
+            responses.push({ label: `${tool}, stored in ${zone}`, zone: expectedZone, response });
+          const created = await callTool("create_handoff", { tone_notes: "zones", timezone: zone });
+          add("create_handoff", zone, created);
+          add("get_latest_handoff", zone, await callTool("get_latest_handoff", {}));
+          add("update_handoff", other, await callTool("update_handoff", { timezone: other }));
+          add("get_handoff", zone, await callTool("get_handoff", { filename: created.filename }));
+        }
+        return { today, task, responses };
+      });
+
+      expect(r.responses).toHaveLength(8);
+      for (const { label, zone, response } of r.responses) {
+        const ts = response.task_summary;
+        expect(ts.as_of_timezone, label).toBe(zone);
+        expect(ts.as_of_date, label).toBe(r.today[zone]);
+        // The task is due today in the west, where the date is still the
+        // earlier one, and already overdue in the east.
+        expect(ids(ts.due_this_week).includes(r.task.id), label).toBe(zone === WEST);
+        expect(ids(ts.overdue).includes(r.task.id), label).toBe(zone === EAST);
+      }
+    });
+
+    it("an invalid timezone gives a normal summary dated in UTC", async () => {
+      const { today, result } = await withStableDates(["UTC"], async (today) => {
+        await callTool("create_handoff", { tone_notes: "bad zone", timezone: "Not/AZone" });
+        return { today, result: await callTool("get_latest_handoff", {}) };
+      });
+
+      expect(result.task_summary_available).toBe(true);
+      expect(result.task_summary.open_count).toBeGreaterThan(0);
+      expect(result.task_summary.as_of_date).toBe(today.UTC);
+      expect(result.task_summary.as_of_timezone).toBe("UTC");
+      expect(result.same_calendar_day).toBe(false);
+    });
+
+    it("completed, deferred and cancelled tasks are never overdue", async () => {
+      const r = await withStableDates(["UTC"], async (today) => {
+        const before = await summaryIn("UTC");
+        const yesterday = addDays(today.UTC, -1);
+        const open = await createDue("Past due, still open", yesterday);
+        const closed: string[] = [];
+        for (const action of ["complete", "defer", "cancel"]) {
+          const task = await createDue(`Past due, then ${action}`, yesterday);
+          await callTool("update_task", { id: task.id, action });
+          closed.push(task.id);
+        }
+        return { before, after: await summaryIn("UTC"), open, closed };
+      });
+
+      const overdue = ids(r.after.overdue);
+      expect(overdue).toContain(r.open.id);
+      for (const id of r.closed) expect(overdue).not.toContain(id);
+      expect(r.after.overdue_count).toBe(r.before.overdue_count + 1);
+    });
+
+    it("all four tools return task_summary_available: true", async () => {
+      const created = await callTool("create_handoff", { tone_notes: "available" });
+      const responses = {
+        create_handoff: created,
+        get_latest_handoff: await callTool("get_latest_handoff", {}),
+        update_handoff: await callTool("update_handoff", { tone_notes: "still available" }),
+        get_handoff: await callTool("get_handoff", { filename: created.filename }),
+      };
+      for (const [tool, response] of Object.entries(responses)) {
+        expect(response.task_summary_available, tool).toBe(true);
+        expect(response.task_summary, tool).not.toBeNull();
+      }
+    });
+
+    // Last in this block: these tasks push all others off the overdue list.
+    it("lists the ten oldest overdue tasks and counts them all", async () => {
+      const months = [7, 2, 12, 5, 1, 9, 4, 11, 3, 8, 6, 10];
+      let created = new Map<number, string>();
+      const r = await withStableDates(["UTC"], async () => {
+        // Clears what a discarded first attempt left behind.
+        for (const id of created.values()) await callTool("update_task", { id, action: "cancel" });
+        created = new Map();
+        const before = await summaryIn("UTC");
+        for (const month of months) {
+          const date = `2000-${String(month).padStart(2, "0")}-15`;
+          created.set(month, (await createDue(`Overdue since ${date}`, date)).id);
+        }
+        return { before, after: await summaryIn("UTC") };
+      });
+
+      const oldestTen = Array.from({ length: 10 }, (_, i) => created.get(i + 1));
+      expect(ids(r.after.overdue)).toEqual(oldestTen);
+      expect(r.after.overdue_count).toBe(r.before.overdue_count + 12);
+    });
+  });
+
   describe("graceful degradation contract", () => {
-    it("task_summary always exposes the three numeric counts", async () => {
+    it("a computed task_summary exposes the three numeric counts", async () => {
       // computeDynamicTaskSummary returns null when its Postgres queries
-      // fail; get_latest_handoff then falls back to computeTaskSummary over
-      // the handoff's own tasks arrays. Both shapes share {open_count,
-      // blocked_count, completed_count}, so consumers can rely on those
-      // fields regardless of source. The enriched item arrays are optional.
+      // fail, and get_latest_handoff passes that null on: there is no fallback
+      // to the handoff's own tasks arrays. With Postgres up, as here, the
+      // counts are numbers and come from the tasks table.
       // (Killing Postgres mid-test is not feasible here — the null path
       // itself is exercised by the unit-level test below.)
       await callTool("create_handoff", {

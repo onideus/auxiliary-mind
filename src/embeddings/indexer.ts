@@ -481,24 +481,26 @@ export async function hasPendingEmbedding(
 
 /**
  * Count rows currently in the pending_embeddings queue.
- * Returns 0 if the table doesn't exist yet or Postgres is unavailable.
+ * Returns null when the count cannot be read (the table doesn't exist yet, or
+ * Postgres is unavailable), so callers can tell "unknown" from an empty queue.
+ * Logs nothing: callers decide what a failed count means.
  */
-export async function getPendingEmbeddingsCount(): Promise<number> {
+export async function getPendingEmbeddingsCount(): Promise<number | null> {
   try {
     const result = await query<{ count: string }>(
       `SELECT count(*)::text AS count FROM pending_embeddings`
     );
     return Number(result.rows[0]?.count ?? 0);
   } catch {
-    return 0;
+    return null;
   }
 }
 
 /**
  * Count queued rows other than handoffs. Used for `remaining` when a drain runs with
- * `skipHandoffs`. Returns 0 if the table doesn't exist yet or Postgres is unavailable,
- * like getPendingEmbeddingsCount, but logs a warning so a failed count is not mistaken
- * for an empty queue.
+ * `skipHandoffs`. Unlike getPendingEmbeddingsCount, returns 0 if the table doesn't exist
+ * yet or Postgres is unavailable, and logs a warning so a failed count is not mistaken for
+ * an empty queue.
  */
 async function getPendingNonHandoffCount(): Promise<number> {
   try {
@@ -744,8 +746,15 @@ export async function drainPendingEmbeddings(
     }
   }
 
-  const remaining = skipHandoffs
-    ? await getPendingNonHandoffCount()
-    : await getPendingEmbeddingsCount();
+  let remaining: number;
+  if (skipHandoffs) {
+    remaining = await getPendingNonHandoffCount();
+  } else {
+    const count = await getPendingEmbeddingsCount();
+    if (count === null) {
+      console.warn("[indexer] Could not count pending embeddings, reporting remaining=0");
+    }
+    remaining = count ?? 0;
+  }
   return { processed, remaining, errors, dropped, failures };
 }

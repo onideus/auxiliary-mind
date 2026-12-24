@@ -70,7 +70,9 @@ A handoff that says `"blocked on legal review, decision needed by Friday"` becom
 
 The `tasks` field is deprecated. Task arrays inside handoffs are stripped server-side. This is not a compatibility bug — it is the design. Tasks belong in the tasks table where they have a status lifecycle, FTS, and a scope filter. A handoff that lists "todo: fix the migration" is a handoff that will still list "todo: fix the migration" three sessions after the migration was fixed, because there is no lifecycle to move it out.
 
-If you find yourself writing tasks into `active_context`, stop and call `create_task` instead. The `task_summary` returned by `get_latest_handoff` is computed live from Postgres — the authoritative view — and will show them.
+If you find yourself writing tasks into `active_context`, stop and call `create_task` instead. The `task_summary` returned by `get_latest_handoff` is computed live from Postgres — the authoritative view — and will show them: counts, critical and blocked items, tasks due from today through seven days ahead (`due_this_week`), and overdue tasks (`overdue`, the ten oldest, with the total in `overdue_count`). "Today" is `as_of_date`, the calendar date in the handoff's timezone, or in UTC when the handoff has no valid timezone; `as_of_timezone` says which was used.
+
+When the database cannot be read, `task_summary` is `null` and `task_summary_available` is `false`. That means the task state is unknown, not that there are no open tasks.
 
 ### Architecture snapshots that rot
 
@@ -82,7 +84,7 @@ If you find yourself writing tasks into `active_context`, stop and call `create_
 - `active_context` captures the conversation arc, key decisions made *this session*, and immediate next steps.
 - `active_context.session_meta` carries the label, surface, and model.
 - `tone_notes` is short and actionable, not a personality profile.
-- `timezone` is set — many derived fields (`same_calendar_day`, `stored_at_local`) depend on it.
+- `timezone` is set — many derived fields (`same_calendar_day`, `stored_at_local`, and the `due_this_week` and `overdue` lists in `task_summary`) depend on it.
 - No `tasks` field; no architecture prose; no dates asserted as urgent without a task backing them.
 
 See [examples/example-handoff.json](examples/example-handoff.json) for a complete valid handoff following these conventions.
