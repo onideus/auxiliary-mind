@@ -6,8 +6,8 @@
 // Deleting one of the parts leaves the tag in place and breaks the pull, and
 // the version list does not say what points at what. So, in this order:
 //
-//   1. Read the registry's tags, then every version. If any tag is not among
-//      the versions, the list is incomplete: delete nothing.
+//   1. Read the registry's tags, then every version. If either list has a tag
+//      that the other lacks, one of them is incomplete: delete nothing.
 //   2. Keep every version with a tag that does not start with "sha-", and every
 //      version newer than the retention window.
 //   3. Keep everything a kept index lists, whatever its age or tags.
@@ -102,11 +102,14 @@ const registryTags = (
 const versions = (await getPages("Version list", `${versionsUrl}?per_page=100`, apiHeaders)).flat();
 
 const listedTags = new Set(versions.flatMap(tagsOf));
-// The tags were read first, so each one must be on the list by now.
-const missing = registryTags.filter((tag) => !listedTags.has(tag));
-if (missing.length) {
-  throw new Error(`The version list lacks tags the registry has: ${missing.join(", ")}. Nothing was deleted.`);
-}
+// Both lists come from the same package, so they must name the same tags. A tag
+// pushed while they are being read also stops the run; the next one will do.
+const requireSame = (what, wanted, found) => {
+  const missing = [...wanted].filter((tag) => !found.has(tag));
+  if (missing.length) throw new Error(`${what}: ${missing.join(", ")}. Nothing was deleted.`);
+};
+requireSame("The version list lacks tags the registry has", registryTags, listedTags);
+requireSame("The registry's tag list lacks tags the version list has", listedTags, new Set(registryTags));
 
 // ── Decide what stays ────────────────────────────────────────────────────────
 const cutoff = Date.now() - RETENTION_DAYS * DAY_MS;
@@ -138,21 +141,25 @@ const remove = versions
   .filter((v) => !keep.has(v.name))
   .sort((a, b) => Number(isBuildIndex(b)) - Number(isBuildIndex(a)));
 
-for (const version of remove) {
-  console.log(
-    `${DRY_RUN ? "WOULD PRUNE" : "PRUNE"} ${version.name} tags=[${tagsOf(version).join(",")}] updated=${version.updated_at}`,
-  );
-  if (DRY_RUN) continue;
-  const res = await fetch(`${versionsUrl}/${version.id}`, { method: "DELETE", headers: apiHeaders });
-  // 404: already gone, which is what was asked for.
-  if (!res.ok && res.status !== 404) throw new Error(`Deleting ${version.name}: HTTP ${res.status}. Stopped here.`);
-}
-
-const pruned = DRY_RUN ? 0 : remove.length;
 const preserved = versions.length - remove.length;
-console.log(`Summary: pruned=${pruned}, preserved=${preserved}${DRY_RUN ? `, would prune=${remove.length} (dry run)` : ""}`);
-if (process.env.GITHUB_OUTPUT) {
-  // would_prune is set on a dry run only.
-  const wouldPrune = DRY_RUN ? `would_prune=${remove.length}\n` : "";
-  appendFileSync(process.env.GITHUB_OUTPUT, `pruned=${pruned}\npreserved=${preserved}\n${wouldPrune}`);
+let pruned = 0;
+try {
+  for (const version of remove) {
+    console.log(
+      `${DRY_RUN ? "WOULD PRUNE" : "PRUNE"} ${version.name} tags=[${tagsOf(version).join(",")}] updated=${version.updated_at}`,
+    );
+    if (DRY_RUN) continue;
+    const res = await fetch(`${versionsUrl}/${version.id}`, { method: "DELETE", headers: apiHeaders });
+    if (res.ok) pruned++;
+    // 404: already gone, which is what was asked for. Not counted as deleted here.
+    else if (res.status !== 404) throw new Error(`Deleting ${version.name}: HTTP ${res.status}. Stopped here.`);
+  }
+} finally {
+  // Also when a delete failed: what was deleted before it is gone, so say so.
+  console.log(`Summary: pruned=${pruned}, preserved=${preserved}${DRY_RUN ? `, would prune=${remove.length} (dry run)` : ""}`);
+  if (process.env.GITHUB_OUTPUT) {
+    // would_prune is set on a dry run only.
+    const wouldPrune = DRY_RUN ? `would_prune=${remove.length}\n` : "";
+    appendFileSync(process.env.GITHUB_OUTPUT, `pruned=${pruned}\npreserved=${preserved}\n${wouldPrune}`);
+  }
 }

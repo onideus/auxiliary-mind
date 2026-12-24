@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -56,7 +58,7 @@ let server;
 afterEach(() => server?.close());
 
 /** Runs the real script against one server that plays the API and the registry. */
-async function prune({ env = { DRY_RUN: "false" }, replace = {}, unlisted, failDelete = {} } = {}) {
+async function prune({ env = { DRY_RUN: "false" }, replace = {}, unlisted, noTags, failDelete = {} } = {}) {
   const versions = FIXTURE.map(([name, tags, age], i) => ({
     id: i + 1,
     name: digest(name),
@@ -87,6 +89,7 @@ async function prune({ env = { DRY_RUN: "false" }, replace = {}, unlisted, failD
     if (url.pathname.startsWith("/v2/o/p/")) {
       if (!authorized("Bearer pull-token")) return send(401);
       if (url.pathname.endsWith("/tags/list")) {
+        if (noTags) return send(200, { name: "o/p", tags: null });
         return page(allTags, (tags) => ({ name: "o/p", tags }), "/v2/o/p/tags/list?page=2"); // relative, as registries send it
       }
       const name = nameOf(url.pathname.split("/").pop());
@@ -104,17 +107,21 @@ async function prune({ env = { DRY_RUN: "false" }, replace = {}, unlisted, failD
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   const base = `http://127.0.0.1:${server.address().port}`;
+  const dir = mkdtempSync(join(tmpdir(), "prune-images-"));
+  const outputFile = join(dir, "output");
   const child = spawn(process.execPath, [SCRIPT], {
     env: {
       PATH: process.env.PATH, OWNER: "o", PACKAGE: "p", GITHUB_TOKEN: "gh-token",
-      GITHUB_API_URL: base, REGISTRY_URL: base, ...env,
+      GITHUB_API_URL: base, REGISTRY_URL: base, GITHUB_OUTPUT: outputFile, ...env,
     },
   });
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
   child.stderr.on("data", (chunk) => (output += chunk));
   const [code] = await once(child, "close");
-  return { code, output, deletes };
+  const written = existsSync(outputFile) ? readFileSync(outputFile, "utf8") : "";
+  rmSync(dir, { recursive: true, force: true });
+  return { code, output, deletes, outputs: written.split("\n").filter(Boolean) };
 }
 
 describe("prune-images", () => {
@@ -151,6 +158,22 @@ describe("prune-images", () => {
     expect(deletes).toEqual([]);
   });
 
+  // The second one is two faults at once: neither list shows the release.
+  it.each([undefined, "release"])("deletes nothing when the tag list is empty and the versions lack %j", async (unlisted) => {
+    const { code, output, deletes } = await prune({ noTags: true, unlisted });
+    expect(deletes).toEqual([]);
+    expect(output).toContain("The registry's tag list lacks tags the version list has:");
+    expect(code).not.toBe(0);
+  });
+
+  it("reports what it deleted when a delete fails part way", async () => {
+    const { code, output, deletes, outputs } = await prune({ failDelete: { "old-amd64": 403 } });
+    expect(deletes).toEqual(["old", "old-sharing", "old-amd64"]);
+    expect(code).not.toBe(0);
+    expect(output).toContain("HTTP 403. Stopped here.");
+    expect(outputs).toEqual(["pruned=2", `preserved=${FIXTURE.length - 5}`]);
+  });
+
   it("lists the plan on a dry run at 0 days, without any part of the release", async () => {
     const { code, output, deletes } = await prune({ env: { DRY_RUN: "true", RETENTION_DAYS: "0" } });
     expect(code).toBe(0);
@@ -178,6 +201,7 @@ describe("prune-images", () => {
     const gone = await prune({ failDelete: { old: 404 } });
     expect(gone.code).toBe(0);
     expect([...gone.deletes].sort()).toEqual(DELETED);
+    expect(gone.outputs[0]).toBe("pruned=4"); // it was not this run that deleted it
     server.close();
     const failed = await prune({ failDelete: { old: 500 } });
     expect(failed.code).not.toBe(0);

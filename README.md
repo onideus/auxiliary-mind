@@ -554,7 +554,7 @@ gh workflow run cleanup.yml -f dry_run=false        # delete now; needs CLEANUP_
 gh variable delete CLEANUP_DELETE                   # back to listing only
 ```
 
-GitHub can [restore a deleted version](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) for 30 days.
+GitHub can [restore a deleted version](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) for 30 days, unless its name has been used again.
 
 ## Pulling Without Cloning
 
