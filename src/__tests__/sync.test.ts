@@ -816,6 +816,7 @@ describe.skipIf(!pgAvailable)("Sync foundation", () => {
          WHERE metadata ? 'content_hash'
            AND metadata->>'content_hash' = $1
            AND (content IS NOT NULL OR pointer IS NOT NULL)
+           AND (content IS NULL OR encode(sha256(convert_to(content, 'UTF8')), 'hex') = $1)
          ORDER BY (content IS NOT NULL) DESC, (pointer IS NOT NULL) DESC
          LIMIT 1`,
         [seedHash]
@@ -1838,6 +1839,37 @@ describe.skipIf(!pgAvailable)("Sync foundation", () => {
         });
       }
 
+      it("refuses a delete that waited for a promotion to ready", async () => {
+        const { id } = await insertArtifact();
+        const result = await withPg((holder) =>
+          withPg(async (observer) => {
+            let deletion: Promise<PushResult>;
+            await holder.query("BEGIN");
+            try {
+              await holder.query("UPDATE artifacts SET status = 'ready' WHERE id = $1", [id]);
+              deletion = pushOne(artifactOp("delete", id));
+              // The delete has reached the row once it waits for the lock.
+              const deadline = Date.now() + 5_000;
+              for (;;) {
+                const res = await observer.query(
+                  `SELECT count(*)::int AS n FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'`
+                );
+                if (res.rows[0].n === 1) break;
+                if (Date.now() > deadline) throw new Error("the delete never reached the row lock");
+                await new Promise((r) => setTimeout(r, 25));
+              }
+            } finally {
+              await holder.query("COMMIT");
+            }
+            return deletion;
+          })
+        );
+        expectConflict(result, "CANNOT_MODIFY_LOCKED_ARTIFACT", id);
+        expect(result.conflict!.current.status).toBe("ready");
+        expect((await artifactRow(id))!.status).toBe("ready");
+      }, 30_000);
+
       it("deleting a missing artifact applies and logs the tombstone", async () => {
         const id = randomUUID();
         const cursor = await maxSeqDb();
@@ -1861,6 +1893,19 @@ describe.skipIf(!pgAvailable)("Sync foundation", () => {
         );
         expect(result.status).toBe("applied");
         expect(result.snapshot.status).toBe("ready");
+      });
+
+      it("STALE_BASE is reported before STATUS_CONFLICT", async () => {
+        const { id } = await insertArtifact();
+        const result = await pushOne(
+          artifactOp(
+            "update",
+            id,
+            { title: "must not apply" },
+            { base_updated_at: "1999-01-01T00:00:00.000Z", expected_status: "ready" }
+          )
+        );
+        expectConflict(result, "STALE_BASE", id);
       });
 
       it("an insert with content stores its hash, and /sync/content serves the text", async () => {
@@ -1949,6 +1994,26 @@ describe.skipIf(!pgAvailable)("Sync foundation", () => {
           expect(result.status).toBe("applied");
           expect(result.snapshot.status).toBe("superseded");
           expect(result.snapshot.metadata.content_hash).toBe(sha256("Approved text."));
+        });
+
+        it("is not served by /sync/content under the hash it kept when superseded", async () => {
+          const approved = "Approved text for the lookup of a kept hash.";
+          const { id } = await insertArtifact({ status: "ready", content: approved });
+          await withPg((c) =>
+            c.query("UPDATE artifacts SET content = 'Altered text.' WHERE id = $1", [id])
+          );
+          const retired = await pushOne(artifactOp("update", id, { status: "superseded" }));
+          expect(retired.snapshot.metadata.content_hash).toBe(sha256(approved));
+
+          const missing = await syncGet(`/sync/content/${sha256(approved)}`);
+          expect(missing.status).toBe(404);
+          expect((await missing.json()).code).toBe("CONTENT_NOT_FOUND");
+
+          // Another artifact that does hold the approved text is found.
+          await insertArtifact({ content: approved });
+          const found = await syncGet(`/sync/content/${sha256(approved)}`);
+          expect(found.status).toBe(200);
+          expect((await found.json()).content).toBe(approved);
         });
       });
 

@@ -211,7 +211,10 @@ async function claim(candidate: Artifact): Promise<Artifact | null> {
   return result;
 }
 
+// Without content or a stored hash there is nothing to compare; the server
+// accepts the claim in both cases.
 function contentHashMatches(artifact: Artifact): boolean {
+  if (!artifact.content || !artifact.metadata.content_hash) return true;
   return sha256Hex(artifact.content) === artifact.metadata.content_hash;
 }
 

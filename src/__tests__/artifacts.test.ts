@@ -1344,6 +1344,13 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
       expect(result.metadata.content_hash).toBe(sha256(APPROVED));
     });
 
+    it("a stored hash that is not a string counts as none", async () => {
+      const id = await seedRow({ status: "ready", content: APPROVED, metadata: { content_hash: 42 } });
+      const result = await callTool("update_artifact", { id, title: "Renamed" });
+      expect(result.title).toBe("Renamed");
+      expect(result.metadata.content_hash).toBe(sha256(APPROVED));
+    });
+
     it("an artifact with neither content nor pointer can be superseded", async () => {
       const id = await seedRow({ status: "draft" });
       const result = await callTool("update_artifact", { id, status: "superseded" });
@@ -1381,6 +1388,13 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
         expect(await changeOps(created.id)).toEqual(["insert"]);
         await callTool("update_artifact", { id: created.id, title: "Renamed" });
         expect(await changeOps(created.id)).toEqual(["insert", "update"]);
+      });
+
+      it("one row for an update with empty metadata, which is not an empty patch", async () => {
+        const id = await seedHashed("draft");
+        const result = await callTool("update_artifact", { id, metadata: {} });
+        expect(result.metadata).toEqual({ content_hash: sha256(APPROVED) });
+        expect(await changeOps(id)).toEqual(["update"]);
       });
 
       it("no row for a refused update", async () => {

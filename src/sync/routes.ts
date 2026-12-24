@@ -1258,6 +1258,11 @@ export function registerSyncRoutes(app: Hono): void {
     // inline content or a non-null pointer, filtering corrupted rows out of
     // consideration entirely.
     //
+    // Inline content must also hash to the requested value: a row can keep a
+    // stored hash that does not match its content (src/artifacts/store.ts,
+    // planHash), and clients cache what this returns under the hash. The index
+    // finds the rows by their stored hash, so only those are hashed here.
+    //
     // `metadata ? 'content_hash'` is a redundant predicate for correctness
     // (`metadata->>'content_hash' = $1` already rules out rows without the
     // key), but it is REQUIRED for the planner to select the partial index
@@ -1272,6 +1277,7 @@ export function registerSyncRoutes(app: Hono): void {
        WHERE metadata ? 'content_hash'
          AND metadata->>'content_hash' = $1
          AND (content IS NOT NULL OR pointer IS NOT NULL)
+         AND (content IS NULL OR encode(sha256(convert_to(content, 'UTF8')), 'hex') = $1)
        ORDER BY (content IS NOT NULL) DESC, (pointer IS NOT NULL) DESC
        LIMIT 1`,
       [hash]
