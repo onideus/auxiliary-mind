@@ -211,6 +211,33 @@ describe("MCP Transport — Content Negotiation", () => {
     expect(body.error).toHaveProperty("code");
     expect(body.error).toHaveProperty("message");
   });
+
+  // @hono/mcp >= 0.4 throws when a session-less transport handles a second
+  // request; the route must build a fresh transport + McpServer per POST.
+  it("serves sequential requests on the stateless endpoint", async () => {
+    const init = await mcpPost(
+      jsonrpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "0.0.0" },
+      })
+    );
+    expect(init.status).toBe(200);
+    const initData = (await parseSseResponse(init)) as any;
+    expect(initData.result).toBeDefined();
+
+    // Notifications get 202 with no body (@hono/mcp >= 0.3.6).
+    const notify = await mcpPost({ jsonrpc: "2.0", method: "notifications/initialized" });
+    expect(notify.status).toBe(202);
+
+    for (let i = 0; i < 2; i++) {
+      const res = await mcpPost(jsonrpc("tools/list", undefined, i + 2));
+      expect(res.status).toBe(200);
+      const data = (await parseSseResponse(res)) as any;
+      expect(data.error).toBeUndefined();
+      expect(Array.isArray(data.result.tools)).toBe(true);
+    }
+  });
 });
 
 describe("MCP Tools", () => {
