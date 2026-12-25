@@ -504,6 +504,38 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(await pendingRow(id)).toMatchObject({ generation: "2", retry_count: 0, last_error: null });
     });
 
+    it("a worker does not touch the row of the same item that was indexed and queued anew", async () => {
+      const id = await pushItem("note", "text one");
+      const rename = (title: string) =>
+        pushApplied({ entity_type: "note", entity_id: id, op: "update", payload: { title } });
+      const first = await pendingRow(id);
+
+      stub.answerFor("text one", "hold");
+      const worker = queue.processQueued("note", id);
+      await waitFor("the request", () => stub.countReceived("text one") === 1);
+      await rename("text two");
+      await indexNow();
+      await rename("text three");
+      // Only the row id tells the new row from the one the worker read.
+      const anew = await pendingRow(id);
+      expect(anew?.generation).toBe(first?.generation);
+      expect(anew?.id).not.toBe(first?.id);
+
+      stub.release("text one");
+      await worker;
+      expect(await indexedText(id)).toBe("text two");
+      expect(await pendingRow(id)).toEqual(anew);
+    });
+
+    it("an item that has no text any more leaves the index and the queue", async () => {
+      const id = await pushItem("note", "Soon blank");
+      await indexNow();
+      await pushApplied({ entity_type: "note", entity_id: id, op: "update", payload: { title: " " } });
+      expect(await queue.drainPendingEmbeddings()).toMatchObject({ processed: 1, errors: 0 });
+      expect(await indexedText(id)).toBeUndefined();
+      expect(await queuedIds()).toEqual([]);
+    });
+
     for (const [ending, answer] of [
       ["succeeds", "healthy"],
       ["fails", { status: 500 }],
@@ -656,6 +688,24 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(second.stdout).toMatch(/Skipped \(pending\): 0\n/);
       expect(await isCompacted(name)).toBe(true);
     }, 60_000);
+
+    it("one that was refused but is indexed already is not queued again", async () => {
+      const name = await writeHandoffFile("h1.json", handoffBody("Original prose."));
+      await queue.enqueueHandoffEmbedding(name);
+      await indexNow();
+      await withSql(
+        `${REFUSE_FUNCTION}
+         CREATE TRIGGER test_refuse_queue BEFORE INSERT ON pending_embeddings
+           FOR EACH ROW EXECUTE FUNCTION test_refuse();`,
+        "DROP TRIGGER test_refuse_queue ON pending_embeddings",
+        async () => expect(await queue.enqueueHandoffEmbedding(name)).toBe(false)
+      );
+
+      // Down, so that a row queued by mistake would still be there.
+      stub.answerAll("down");
+      await queue.workQueueOnce();
+      expect(await queuedIds()).toEqual([]);
+    });
 
     it("replaces all chunks when a handoff is indexed again", async () => {
       const name = await writeHandoffFile("h1.json", {
@@ -816,6 +866,28 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(await queuedIds()).toEqual([]);
     });
 
+    it("does not queue a handoff that is indexed while reconcile reads the files", async () => {
+      const name = await writeHandoffFile("h1.json", handoffBody("Indexed meanwhile."));
+      const { indexHandoff } = await import("../embeddings/indexer.js");
+      const poolQuery = db.pool.query.bind(db.pool) as (...args: unknown[]) => unknown;
+      let indexedMeanwhile = false;
+      const spy = vi.spyOn(db.pool, "query").mockImplementation((async (...args: unknown[]) => {
+        // The last statement of reconcile, after the names have been compared.
+        if (String(args[0]).includes("unnest(") && !indexedMeanwhile) {
+          indexedMeanwhile = true;
+          await indexHandoff(name, handoffBody("Indexed meanwhile."));
+        }
+        return poolQuery(...args);
+      }) as never);
+      try {
+        await queue.reconcileIndexQueue();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(indexedMeanwhile).toBe(true);
+      expect(await queuedIds()).toEqual([]);
+    });
+
     it("leaves the row of an item that is queued already as it is", async () => {
       const id = await pushItem("task", "Waiting");
       await db.query("UPDATE pending_embeddings SET retry_count = 2");
@@ -910,10 +982,13 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
 
       const [{ id }] = await sql<{ id: string }>("SELECT id FROM notes");
       expect(await indexedText(id)).toBeUndefined();
+      // Neither indexed nor queued: found only if startup reconciles.
+      const missed = await insertRaw("task", "Missed by an older version");
 
       stub.reset();
       startServer();
       await waitFor("the note in the index", () => isIndexed(id, "saved before the crash"), 25_000);
+      await waitFor("the missed task", () => isIndexed(missed, "Missed by an older version"));
     }, 60_000);
 
     it("listens while items are queued and the embedding server hangs", async () => {
