@@ -645,7 +645,7 @@ Common causes:
 
 **`/health/ready` returns `"degraded"`**
 If the answer has `"writable":false`, the data directory is not writable: check ownership (UID 999) and that the volume mount exists. Otherwise look at `database`:
-- `unavailable`: a database is configured, but the server cannot use it. Check that Postgres is running and the `PG*` variables; the server's log has the reason.
+- `unavailable`: a database is configured, but the server cannot use it, or it is read-only. Check that Postgres is running and the `PG*` variables; the server's log has the reason.
 - `migrations_pending`: the database is not up to date. Look in the log for `Migration ... failed`.
 - `newer_than_server`: a newer version of the server has upgraded this database. See [docs/upgrading.md](docs/upgrading.md#3-go-back).
 

@@ -515,7 +515,7 @@ Server starts on `http://localhost:3100`. MCP endpoint at `/mcp`. Health at `/he
 }
 ```
 
-Readiness at `/health/ready` — verifies the data directory is writable by round-tripping a temp file, and asks the database for its state with one query at the time of the request (`getDatabaseState`; overlapping requests share the query, a settled answer is not cached). Returns `{status, writable, database, uptime}`. `database` is one word: `ok`, `not_configured` (HTTP 200 for both), `unavailable`, `migrations_pending` or `newer_than_server` (HTTP 503). `status` is `"ok"` with 200 and `"degraded"` with 503; `writable: false` also gives 503. The route has no sign-in, so never add a host, an error text or a file name to it.
+Readiness at `/health/ready` — verifies the data directory is writable by round-tripping a temp file, and asks the database for its state with one query at the time of the request (`getDatabaseState`; overlapping requests share the query, a settled answer is not cached). Returns `{status, writable, database, uptime}`. `database` is one word: `ok`, `not_configured` (HTTP 200 for both), `unavailable`, `migrations_pending` or `newer_than_server` (HTTP 503). A read-only database is `unavailable`. `not_configured` needs both: no `PG*` variable, and no database that this process has used (`isDatabaseExpected`). `status` is `"ok"` with 200 and `"degraded"` with 503; `writable: false` also gives 503. The route has no sign-in, so never add a host, an error text or a file name to it.
 
 For contribution guidelines (PR process, branch naming, review expectations), see `CONTRIBUTING.md` in the repo root.
 

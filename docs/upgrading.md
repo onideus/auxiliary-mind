@@ -108,8 +108,8 @@ with 503 when it cannot. The field `database` says why:
 | `database` | HTTP | What it means | What to do |
 |---|---|---|---|
 | `ok` | 200 | The database is there and up to date | Nothing |
-| `not_configured` | 200 | No database is set up. Handoffs work; tasks, notes, artifacts and search need one | Nothing, if you only use handoffs |
-| `unavailable` | 503 | A database is set up, but the server cannot use it | Check that Postgres runs, and the `PG*` settings. The app's log has the reason |
+| `not_configured` | 200 | No database is set up, and none has been used since the server started. Handoffs work; tasks, notes, artifacts and search need one | Nothing, if you only use handoffs |
+| `unavailable` | 503 | A database is set up, but the server cannot use it, or it refuses every write | Check that Postgres runs and is not read-only, and the `PG*` settings. The app's log has the reason |
 | `migrations_pending` | 503 | The database is not up to date | Look in the app's log for a migration that failed. The server tries again by itself |
 | `newer_than_server` | 503 | A newer version has upgraded this database | See [Go back](#3-go-back) |
 

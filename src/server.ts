@@ -15,7 +15,7 @@ import {
   databaseReadyMessage,
   describeStartupProblem,
   getDatabaseState,
-  isDatabaseConfigured,
+  isDatabaseExpected,
   isFinalStartupError,
   newerDatabaseMessage,
 } from "./db/status.js";
@@ -354,7 +354,7 @@ async function migrateAndReport(): Promise<void> {
 }
 
 function logDatabaseProblem(err: unknown): void {
-  const { level, text } = describeStartupProblem(err, isDatabaseConfigured(process.env));
+  const { level, text } = describeStartupProblem(err, isDatabaseExpected());
   console[level](text);
 }
 
@@ -448,7 +448,7 @@ async function main() {
         onFailed: (err) => {
           // "No database configured" is said once, at startup. A deployment
           // that uses only handoffs would otherwise log it every 15 minutes.
-          if (describeStartupProblem(err, isDatabaseConfigured(process.env)).level !== "info") {
+          if (describeStartupProblem(err, isDatabaseExpected()).level !== "info") {
             logDatabaseProblem(err);
           }
         },

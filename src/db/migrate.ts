@@ -74,6 +74,16 @@ export function unknownMigrations(recorded: Iterable<string>, shipped: string[])
   return [...recorded].filter((name) => !known.has(name));
 }
 
+let databaseInUse = false;
+
+/**
+ * Whether this process has found a database that is its own: the tracking table
+ * is there and holds nothing unknown. True for the rest of the process.
+ */
+export function isDatabaseInUse(): boolean {
+  return databaseInUse;
+}
+
 /**
  * Apply the migrations that the database does not have yet, and return how
  * many this build ships. A database with a migration that this build does not
@@ -98,6 +108,7 @@ export async function runMigrations(): Promise<number> {
 
   const unknown = unknownMigrations(appliedSet, files);
   if (unknown.length > 0) throw new DatabaseNewerError(unknown);
+  databaseInUse = true;
 
   for (const file of files) {
     if (appliedSet.has(file)) {

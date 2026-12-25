@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  * states on a running server are covered by startup.test.ts.
  */
 
-type Rows = { rows: Array<{ filename: string }> };
+type Rows = { rows: Array<{ filename: string; read_only: string }> };
 
 const { queryWithTimeout } = vi.hoisted(() => ({
   queryWithTimeout: vi.fn<(text: string, timeoutMs: number) => Promise<Rows>>(),
@@ -35,7 +35,9 @@ import {
 const { files: SHIPPED } = await listMigrationFiles();
 
 const withCode = (message: string, code: string) => Object.assign(new Error(message), { code });
-const recorded = (names: string[]): Rows => ({ rows: names.map((filename) => ({ filename })) });
+const recorded = (names: string[], read_only = "off"): Rows => ({
+  rows: names.map((filename) => ({ filename, read_only })),
+});
 
 describe("isDatabaseConfigured", () => {
   it.each(["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"])("is true when %s is set", (name) => {
@@ -176,13 +178,39 @@ describe("getDatabaseState", () => {
     expect(await getDatabaseState()).toBe("unavailable");
   });
 
-  it("is not_configured when nothing is configured and nothing can be reached", async () => {
-    delete process.env.PGHOST;
-    queryWithTimeout.mockRejectedValueOnce(withCode("", "ECONNREFUSED"));
-    expect(await getDatabaseState()).toBe("not_configured");
-    // Something answered on the default address, so there is a database.
-    queryWithTimeout.mockRejectedValueOnce(withCode("permission denied", "42501"));
+  it("is unavailable when the database refuses writes, and newer_than_server if that applies too", async () => {
+    queryWithTimeout.mockResolvedValueOnce(recorded(SHIPPED, "on"));
     expect(await getDatabaseState()).toBe("unavailable");
+    queryWithTimeout.mockResolvedValueOnce(recorded([...SHIPPED, UNKNOWN], "on"));
+    expect(await getDatabaseState()).toBe("newer_than_server");
+  });
+
+  // The last three: a Postgres on the default address that belongs to something else.
+  it.each(["ECONNREFUSED", "42P01", "42501", "42703"])(
+    "is not_configured when nothing is configured and no database was ever used (%s)",
+    async (code) => {
+      delete process.env.PGHOST;
+      queryWithTimeout.mockRejectedValueOnce(withCode("", code));
+      expect(await getDatabaseState()).toBe("not_configured");
+    }
+  );
+
+  it.each([
+    ["ECONNREFUSED", "unavailable"],
+    ["42P01", "migrations_pending"],
+  ])("does not call a database unconfigured that this process has used (%s)", async (code, state) => {
+    delete process.env.PGHOST;
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.resetModules();
+    // Fresh modules: the use is remembered for the life of the process.
+    const { runMigrations } = await import("../db/migrate.js");
+    const status = await import("../db/status.js");
+    expect(status.isDatabaseExpected()).toBe(false);
+    await runMigrations();
+    expect(status.isDatabaseExpected()).toBe(true);
+    queryWithTimeout.mockRejectedValueOnce(withCode("", code));
+    expect(await status.getDatabaseState()).toBe(state);
+    vi.restoreAllMocks();
   });
 
   it("runs one query with a time limit for calls that overlap, and a new one afterwards", async () => {

@@ -2,6 +2,7 @@ import { queryWithTimeout } from "./client.js";
 import { errorText } from "./error-text.js";
 import {
   DatabaseNewerError,
+  isDatabaseInUse,
   listMigrationFiles,
   MigrationFailedError,
   NoMigrationFilesError,
@@ -22,6 +23,11 @@ const PG_VARIABLES = ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"];
  */
 export function isDatabaseConfigured(env: NodeJS.ProcessEnv): boolean {
   return PG_VARIABLES.some((name) => (env[name] ?? "") !== "");
+}
+
+/** Whether an unreachable database is a problem, and not just one that was never set up. */
+export function isDatabaseExpected(): boolean {
+  return isDatabaseConfigured(process.env) || isDatabaseInUse();
 }
 
 /** An SQL error, other than one that refuses the connection itself. */
@@ -140,19 +146,21 @@ async function readDatabaseState(): Promise<DatabaseState> {
   } catch {
     return "unavailable";
   }
-  let recorded: Set<string>;
+  let rows: Array<{ filename: string; read_only: string }>;
   try {
-    const result = await queryWithTimeout<{ filename: string }>(
-      "SELECT filename FROM _migrations",
+    ({ rows } = await queryWithTimeout<{ filename: string; read_only: string }>(
+      "SELECT filename, current_setting('transaction_read_only') AS read_only FROM _migrations",
       STATE_QUERY_TIMEOUT_MS
-    );
-    recorded = new Set(result.rows.map((r) => r.filename));
+    ));
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code === "42P01") return "migrations_pending";
-    return isDatabaseConfigured(process.env) || databaseAnswered(err)
-      ? "unavailable"
-      : "not_configured";
+    // Whatever answers on the default address may belong to something else, and
+    // must not keep a server that only stores handoffs from being ready.
+    if (!isDatabaseExpected()) return "not_configured";
+    return (err as { code?: unknown } | null)?.code === "42P01" ? "migrations_pending" : "unavailable";
   }
+  const recorded = new Set(rows.map((r) => r.filename));
   if (unknownMigrations(recorded, shipped).length > 0) return "newer_than_server";
+  // A standby, or a database set to read-only: every save would fail.
+  if (rows[0]?.read_only === "on") return "unavailable";
   return shipped.every((name) => recorded.has(name)) ? "ok" : "migrations_pending";
 }

@@ -210,6 +210,26 @@ describe.skipIf(!pgAvailable)("a running server and its database", { timeout: 60
     expect(reply.error).toBeUndefined();
     expect(reply.tasks).toEqual([]);
   });
+
+  it("does not report ready while the database refuses writes", async () => {
+    const setReadOnly = async (value: "on" | "off") => {
+      await sql("postgres", `ALTER DATABASE ${PG_DATABASE} SET default_transaction_read_only = ${value}`);
+      await sql(
+        "postgres",
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+        [PG_DATABASE]
+      );
+    };
+    await setReadOnly("on");
+    try {
+      await until("503", async () => (await ready()).http === 503);
+      // The first answer can still be about the ended connections.
+      expect((await ready()).body).toMatchObject({ status: "degraded", database: "unavailable" });
+    } finally {
+      await setReadOnly("off");
+    }
+    await until("200", async () => (await ready()).http === 200);
+  });
 });
 
 describe.skipIf(!pgAvailable)("a connection lost inside a transaction", () => {
