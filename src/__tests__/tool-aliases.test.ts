@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import { rm, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
 import { spawnServer, stopServer } from "./helpers/spawn-server.js";
 import {
   TOOL_ALIASES,

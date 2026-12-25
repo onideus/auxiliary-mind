@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { SamplingProvider } from "../../entities/providers/sampling.js";
-import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { Server } from "@modelcontextprotocol/server";
 
 // ── Mock server factory ──────────────────────────────────────────────────────
 
@@ -8,6 +8,7 @@ function makeServer(overrides: Partial<{
   caps: Record<string, unknown> | undefined | null;
   createMessageResult: Record<string, unknown>;
   createMessageError: Error;
+  protocolVersion: string;
 }> = {}): Server {
   const defaultResult = {
     role: "assistant",
@@ -21,6 +22,7 @@ function makeServer(overrides: Partial<{
 
   return {
     getClientCapabilities: vi.fn().mockReturnValue(capsValue),
+    getNegotiatedProtocolVersion: vi.fn().mockReturnValue(overrides.protocolVersion ?? "2025-11-25"),
     createMessage: overrides.createMessageError
       ? vi.fn().mockRejectedValue(overrides.createMessageError)
       : vi.fn().mockResolvedValue(overrides.createMessageResult ?? defaultResult),
@@ -37,6 +39,11 @@ describe("SamplingProvider.available()", () => {
   it("returns true when client capabilities include sampling", async () => {
     const server = makeServer({ caps: { sampling: { createMessage: {} } } });
     expect(await makeProvider(server).available()).toBe(true);
+  });
+
+  it("returns false on a protocol revision without server-to-client requests", async () => {
+    const server = makeServer({ caps: { sampling: {} }, protocolVersion: "2026-07-28" });
+    expect(await makeProvider(server).available()).toBe(false);
   });
 
   it("returns false when client capabilities are undefined", async () => {

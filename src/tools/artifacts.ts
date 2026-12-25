@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
@@ -304,7 +304,8 @@ export function registerArtifactTools(mcpServer: McpServer): void {
   );
 
   // ── get_artifact ─────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "get_artifact",
     GET_ARTIFACT_DESC,
     {
@@ -327,7 +328,8 @@ export function registerArtifactTools(mcpServer: McpServer): void {
   );
 
   // ── list_artifacts ───────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "list_artifacts",
     LIST_ARTIFACTS_DESC,
     {
@@ -399,7 +401,8 @@ export function registerArtifactTools(mcpServer: McpServer): void {
   );
 
   // ── search_artifacts ─────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "search_artifacts",
     SEARCH_ARTIFACTS_DESC,
     {
@@ -472,7 +475,8 @@ export function registerArtifactTools(mcpServer: McpServer): void {
   );
 
   // ── update_artifact ──────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "update_artifact",
     UPDATE_ARTIFACT_DESC,
     {

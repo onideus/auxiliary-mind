@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
 import { join } from "node:path";
 import { config } from "../config.js";
@@ -621,7 +621,8 @@ export function registerHandoffTools(mcpServer: McpServer): void {
   );
 
   // ── get_latest_handoff ─────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "get_latest_handoff",
     GET_LATEST_HANDOFF_DESCRIPTION,
     {

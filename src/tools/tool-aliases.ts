@@ -1,6 +1,5 @@
 import { z } from "zod";
-import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { config } from "../config.js";
 import { applyEdits, type ContentEdit } from "./note-edits.js";
 
@@ -42,6 +41,28 @@ export interface LegacyAdapter {
   handler: (args: never) => Promise<CallToolResult>;
 }
 
+/** What a tool implements: parsed arguments and the SDK's request context in, a result out. */
+export type ToolHandler<Shape extends z.ZodRawShape> = (
+  args: z.output<z.ZodObject<Shape>>,
+  ctx: ServerContext
+) => Promise<CallToolResult>;
+
+/**
+ * The one place a tool reaches the SDK. `z.object` drops unknown parameters
+ * rather than refusing them.
+ */
+function register<Shape extends z.ZodRawShape>(
+  mcpServer: McpServer,
+  name: string,
+  description: string,
+  shape: Shape,
+  handler: ToolHandler<Shape>
+): void {
+  mcpServer.registerTool(name, { description, inputSchema: z.object(shape) }, (args, ctx) =>
+    handler(args as z.output<z.ZodObject<Shape>>, ctx)
+  );
+}
+
 /**
  * Register a tool under `name` and, while LEGACY_TOOL_NAMES is on, under each
  * deprecated name from TOOL_ALIASES. An alias gets the same schema and
@@ -54,21 +75,21 @@ export function registerTool<Args extends z.ZodRawShape>(
   name: string,
   description: string,
   schema: Args,
-  handler: ToolCallback<Args>,
+  handler: ToolHandler<Args>,
   adapters: Record<string, LegacyAdapter> = {}
 ): void {
-  mcpServer.tool(name, description, schema, handler);
+  register(mcpServer, name, description, schema, handler);
   if (!config.legacyToolNames) return;
 
   for (const oldName of legacyNamesFor(name)) {
     const adapter = adapters[oldName];
     const aliasSchema = (adapter?.schema ?? schema) as Args;
-    const target = (adapter?.handler ?? handler) as ToolCallback<Args>;
-    const aliasHandler = ((args, extra) => {
+    const target = (adapter?.handler ?? handler) as unknown as ToolHandler<Args>;
+    const aliasHandler = ((args, ctx) => {
       console.log(`[deprecated-tool] ${oldName} called; use ${name}`);
-      return target(args, extra);
-    }) as ToolCallback<Args>;
-    mcpServer.tool(oldName, aliasDescription(name), aliasSchema, aliasHandler);
+      return target(args, ctx);
+    }) as ToolHandler<Args>;
+    register(mcpServer, oldName, aliasDescription(name), aliasSchema, aliasHandler);
   }
 }
 

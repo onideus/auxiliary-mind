@@ -1,11 +1,13 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 export function registerPrompts(server: McpServer): void {
-  server.prompt(
+  server.registerPrompt(
     "session_start",
-    "Initialize a session by loading handoff state and checking for relevant prior decisions. Use this at the start of every conversation.",
-    { topic: z.string().optional().describe("Primary topic for this session, if known") },
+    {
+      description: "Initialize a session by loading handoff state and checking for relevant prior decisions. Use this at the start of every conversation.",
+      argsSchema: z.object({ topic: z.string().optional().describe("Primary topic for this session, if known") }),
+    },
     async (args) => ({
       messages: [
         {
@@ -30,10 +32,12 @@ export function registerPrompts(server: McpServer): void {
     })
   );
 
-  server.prompt(
+  server.registerPrompt(
     "architect",
-    "Load architectural context before discussing design decisions. Searches notes and artifacts for prior decisions on the given topic.",
-    { topic: z.string().describe("Architecture topic to research (e.g., 'pipeline', 'embeddings', 'auth')") },
+    {
+      description: "Load architectural context before discussing design decisions. Searches notes and artifacts for prior decisions on the given topic.",
+      argsSchema: z.object({ topic: z.string().describe("Architecture topic to research (e.g., 'pipeline', 'embeddings', 'auth')") }),
+    },
     async (args) => ({
       messages: [
         {
@@ -56,10 +60,12 @@ export function registerPrompts(server: McpServer): void {
     })
   );
 
-  server.prompt(
+  server.registerPrompt(
     "plan",
-    "Load task and artifact state before planning new work. Prevents duplicate task creation and contradictory decisions.",
-    { area: z.string().describe("Work area to plan (e.g., 'auxiliary-mind', 'pipeline', 'demo')") },
+    {
+      description: "Load task and artifact state before planning new work. Prevents duplicate task creation and contradictory decisions.",
+      argsSchema: z.object({ area: z.string().describe("Work area to plan (e.g., 'auxiliary-mind', 'pipeline', 'demo')") }),
+    },
     async (args) => ({
       messages: [
         {

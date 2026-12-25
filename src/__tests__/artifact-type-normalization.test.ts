@@ -58,13 +58,13 @@ function fakeRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-// Capture tool handlers by intercepting mcpServer.tool()
+// Capture tool handlers by intercepting mcpServer.registerTool()
 type ToolHandler = (args: Record<string, unknown>) => Promise<unknown>;
 
 function buildMockServer() {
   const handlers: Record<string, ToolHandler> = {};
   const mcpServer = {
-    tool: (name: string, _desc: string, _schema: unknown, handler: ToolHandler) => {
+    registerTool: (name: string, _config: unknown, handler: ToolHandler) => {
       handlers[name] = handler;
     },
   };

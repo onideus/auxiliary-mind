@@ -128,7 +128,7 @@ These six tools are registered only when `ENTITY_TOOLS` resolves on. The default
 
 ## Architecture
 
-- **Server:** Hono 4.x + StreamableHTTP MCP transport (Node.js 22, TypeScript)
+- **Server:** Hono 4.x + the MCP TypeScript SDK v2 over Streamable HTTP (Node.js 22, TypeScript)
 - **Storage (Tier 1):** Append-only JSON files in `./data/handoffs/`
 - **Database (Tier 2):** PostgreSQL 16 with pgvector extension
 - **Content primitives:** Handoffs (ephemeral session state), Tasks (lifecycle-managed action items), Notes (permanent knowledge — decisions, patterns, insights), Artifacts (generated outputs with lifecycle state and execution ordering)

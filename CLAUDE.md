@@ -33,9 +33,9 @@ This is not a corporate compliance checkbox — it is an architectural constrain
 
 ## Architecture
 
-**Stack:** Hono 4.x + `@hono/mcp` StreamableHTTP transport, Node.js 22, TypeScript, PostgreSQL 16 + pgvector, TEI embeddings.
+**Stack:** Hono 4.x + the MCP TypeScript SDK v2 (`@modelcontextprotocol/server`), Node.js 22, TypeScript, PostgreSQL 16 + pgvector, TEI embeddings.
 
-**Transport model:** Stateless JSON-RPC over HTTP POST to `/mcp`. Each request creates a fresh `McpServer` + `StreamableHTTPTransport` pair — there is no persistent session or SSE streaming. GET and DELETE on `/mcp` return 405. This is intentional: an earlier singleton approach caused McpServer leaks and was replaced with per-request instantiation during the v0.5.0 hardening pass.
+**Transport model:** Stateless JSON-RPC over HTTP POST to `/mcp`. The handler in `src/mcp-handler.ts` builds a fresh `McpServer` for each request and serves both protocol revision 2026-07-28 and clients that open with `initialize` (2025-11-25 and older). Each reply is one short event stream that ends with the result; there are no sessions and no standing streams. GET and DELETE on `/mcp` return 405. This is intentional: an earlier singleton approach caused McpServer leaks and was replaced with per-request instantiation during the v0.5.0 hardening pass.
 
 **Auth:** The server itself is unauthenticated. Auth is delegated externally to [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) which handles OAuth 2.1 with manual client registration (not DCR — Dynamic Client Registration was evaluated and rejected). The server trusts its network boundary. Never expose the MCP port directly to the internet — use a Cloudflare Tunnel or similar reverse proxy with mcp-auth-proxy in front.
 
@@ -75,6 +75,8 @@ Before adding or modifying MCP tools, read the `mcp-builder` skill reference for
 
 Search and retrieval tool descriptions (`search_context`, `search_notes`, `search_tasks`, `search_artifacts`, `get_note_history` and `get_latest_handoff`) carry the CALL-THIS-WHEN / DO-NOT-CALL-WHEN / CONSEQUENCE-OF-SKIPPING structure as three labelled lines, one line each: `CALL THIS WHEN:`, `DO NOT CALL WHEN:`, `CONSEQUENCE OF SKIPPING:`. The pattern enumerates trigger conditions, non-triggers, and the cost of failing to call the tool when needed, and produces measurably higher call-through rates than purely informational descriptions. When adding new search or retrieval tools, follow this pattern. Write and fetch tools (which are reactive to explicit user requests) do not carry the labels; give them at most one short "Call when … / not when …" line when the name does not make it obvious. `tool-budget.test.ts` checks which tools carry the labels.
 
+Tools are registered only through `registerTool` in `src/tools/tool-aliases.ts`; no other code calls the SDK's own `registerTool`.
+
 ### Tool naming
 
 Every tool name is `verb_noun`, snake_case. The noun is singular when the tool handles one record and plural when it returns many. Each verb has one meaning:
@@ -87,7 +89,7 @@ Every tool name is `verb_noun`, snake_case. The noun is singular when the tool h
 
 `search_context` (the one cross-type search) and `get_latest_handoff` (`get_` plus a qualifier) are the established exceptions-that-fit. New tools follow this convention; do not add synonyms (`store_`, `patch_`, `browse_`, `fetch_`).
 
-**Deprecated aliases (this release only).** Nine tools were renamed (`store_handoff`→`create_handoff`, `patch_handoff`→`update_handoff`, `store_artifact`→`create_artifact`, `patch_artifact`→`edit_artifact`, `str_replace_note`→`edit_note`, `browse_entities`→`list_entities`, `entity_relations`→`get_entity_relations` — the tool only; the table keeps its name —, `run_extraction`→`create_extraction_run`, `compare_extractions`→`compare_extraction_runs`). `src/tools/tool-aliases.ts` holds the old→new table and `registerTool(...)`, used at those nine registration sites: it registers the new name and, while `LEGACY_TOOL_NAMES` is on (default), the old name with the same schema and handler, the description `Deprecated alias of <new>. …`, and a `[deprecated-tool] <old> called; use <new>` log line per call. `str_replace_note` is the one exception: an explicit adapter keeps its old input (`old_str`/`new_str`), numeric `replacements`, and old error bodies. No description, prompt or error message may point callers at an old name. The aliases and the flag are removed next release (ROADMAP).
+**Deprecated aliases (this release only).** Nine tools were renamed (`store_handoff`→`create_handoff`, `patch_handoff`→`update_handoff`, `store_artifact`→`create_artifact`, `patch_artifact`→`edit_artifact`, `str_replace_note`→`edit_note`, `browse_entities`→`list_entities`, `entity_relations`→`get_entity_relations` — the tool only; the table keeps its name —, `run_extraction`→`create_extraction_run`, `compare_extractions`→`compare_extraction_runs`). `src/tools/tool-aliases.ts` holds the old→new table and `registerTool(...)`: for a renamed tool it registers the new name and, while `LEGACY_TOOL_NAMES` is on (default), the old name with the same schema and handler, the description `Deprecated alias of <new>. …`, and a `[deprecated-tool] <old> called; use <new>` log line per call. `str_replace_note` is the one exception: an explicit adapter keeps its old input (`old_str`/`new_str`), numeric `replacements`, and old error bodies. No description, prompt or error message may point callers at an old name. The aliases and the flag are removed next release (ROADMAP).
 
 ## Pipeline metadata contract (cc-prompt artifacts)
 
@@ -101,6 +103,8 @@ src/
   mcp-server.ts            # createMcpServer() factory + version + server instructions; side-effect-free on import
                            #   (no listen, migrations, providers or DB connection), so tests
                            #   build the real server in memory
+  mcp-handler.ts           # createMcpHttpHandler(): the SDK's HTTP handler for POST /mcp (both protocol
+                           #   generations, event-stream replies, request size cap); side-effect-free
   config.ts                # All env var reads, centralized defaults; resolveEntityToolsEnabled
   storage/
     json-store.ts          # File I/O for handoffs + archiveHandoff (pre-compaction copy)
@@ -124,7 +128,7 @@ src/
     server-instructions.ts # MCP server `instructions`: shared background sent once (primitives,
                            #   scope, provenance, read-before-write). Never the only home of a fact
                            #   a model needs to call a tool: some clients do not show instructions
-    tool-aliases.ts        # Deprecated tool-name aliases (old → new), registerTool wrapper,
+    tool-aliases.ts        # registerTool (the only way in for a tool), deprecated name aliases (old → new),
                            #   str_replace_note adapter; gated by LEGACY_TOOL_NAMES
     search-aliases.ts      # Query alias expansion for semantic search
     entities.ts            # Entity seed loading + context_envelope generation
@@ -203,6 +207,8 @@ src/
                            #   process, no Postgres)
       embedding-stub.ts    # EmbeddingStub: local embedding server whose answer is set per text
     server.test.ts         # Integration: server spawn + HTTP
+    mcp-protocol.test.ts   # In-process: SDK clients of both protocol generations against
+                           #   createMcpHttpHandler(), refused requests, stream endings
     merge.test.ts          # Unit: mergeHandoff logic
     indexer.test.ts        # Unit: text extraction + chunking
     indexer-outcomes.test.ts  # Unit: indexed/queued/lost per item, indexAll* counts (mocked DB/TEI)
@@ -515,7 +521,7 @@ from inside. See [`.devcontainer/BLAST-SETUP.md`](.devcontainer/BLAST-SETUP.md).
 
 1. **No polymorphic tools.** Each tool does one thing. Don't combine create/update into a single tool or add mode switches.
 
-2. **Don't break the stateless request model.** Each POST to `/mcp` creates a fresh McpServer + transport. There are no persistent sessions, no SSE streaming, no session state between requests. A previous singleton approach caused resource leaks — the per-request model is intentional.
+2. **Don't break the stateless request model.** Each POST to `/mcp` creates a fresh McpServer. Its reply is one short event stream that ends with the result. There are no sessions, no standing streams and no state between requests. A previous singleton approach caused resource leaks — the per-request model is intentional.
 
 3. **Don't maintain task lists outside Postgres.** The tasks table is the single source of truth. Handoff `tasks` arrays are a legacy convenience for quick session state — they are not authoritative. Tool descriptions explicitly say this.
 

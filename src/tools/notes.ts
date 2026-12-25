@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool, strReplaceNoteAdapter } from "./tool-aliases.js";
 import { pool, query } from "../db/client.js";
 import { withTransaction } from "../db/changes.js";
@@ -323,7 +323,8 @@ async function editNoteContent(
 
 export function registerNoteTools(mcpServer: McpServer): void {
   // ── create_note ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "create_note",
     CREATE_NOTE_DESC,
     {
@@ -403,7 +404,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── get_note ─────────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "get_note",
     GET_NOTE_DESC,
     {
@@ -445,7 +447,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── list_notes ───────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "list_notes",
     LIST_NOTES_DESC,
     {
@@ -517,7 +520,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── search_notes ─────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "search_notes",
     SEARCH_NOTES_DESC,
     {
@@ -711,7 +715,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── update_note ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "update_note",
     UPDATE_NOTE_DESC,
     {
@@ -864,7 +869,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── append_note ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "append_note",
     APPEND_NOTE_DESC,
     {
@@ -892,7 +898,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── delete_note ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "delete_note",
     DELETE_NOTE_DESC,
     {
@@ -925,7 +932,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── supersede_note ───────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "supersede_note",
     SUPERSEDE_NOTE_DESC,
     {
@@ -967,7 +975,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── get_note_history ─────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "get_note_history",
     GET_NOTE_HISTORY_DESC,
     {
@@ -1085,7 +1094,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
   );
 
   // ── prune_note_history ───────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "prune_note_history",
     PRUNE_NOTE_HISTORY_DESC,
     {

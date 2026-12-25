@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
+import { registerTool } from "./tool-aliases.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
 import { enqueueEmbeddingInTx, processQueued } from "../embeddings/queue.js";
@@ -119,7 +120,8 @@ Returns: tasks[] (full tasks), total_count, next_step.`;
 
 export function registerTaskTools(mcpServer: McpServer): void {
   // ── create_task ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "create_task",
     CREATE_TASK_DESC,
     {
@@ -177,7 +179,8 @@ export function registerTaskTools(mcpServer: McpServer): void {
   );
 
   // ── get_task ─────────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "get_task",
     GET_TASK_DESC,
     {
@@ -200,7 +203,8 @@ export function registerTaskTools(mcpServer: McpServer): void {
   );
 
   // ── list_tasks ───────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "list_tasks",
     LIST_TASKS_DESC,
     {
@@ -318,7 +322,8 @@ export function registerTaskTools(mcpServer: McpServer): void {
   );
 
   // ── update_task ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "update_task",
     UPDATE_TASK_DESC,
     {
@@ -480,7 +485,8 @@ export function registerTaskTools(mcpServer: McpServer): void {
   );
 
   // ── search_tasks ─────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "search_tasks",
     SEARCH_TASKS_DESC,
     {

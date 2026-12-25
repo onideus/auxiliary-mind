@@ -15,7 +15,7 @@
 
 import { buildExtractionPrompt, parseTriples } from "../prompts.js";
 import type { EntityExtractor, ExtractionResult } from "../types.js";
-import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { Server } from "@modelcontextprotocol/server";
 import { config } from "../../config.js";
 
 const PROVIDER_NAME = "mcp-sampling";
@@ -41,6 +41,10 @@ export class SamplingProvider implements EntityExtractor {
   }
 
   async available(): Promise<boolean> {
+    // From protocol revision 2026-07-28 on, a server cannot send a request to
+    // the client while it is handling one.
+    const version = this.server.getNegotiatedProtocolVersion();
+    if (version !== undefined && version >= "2026-07-28") return false;
     const caps = this.server.getClientCapabilities();
     return caps?.sampling != null;
   }
