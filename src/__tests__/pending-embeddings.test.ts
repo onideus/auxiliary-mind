@@ -98,6 +98,54 @@ describe.skipIf(!pgAvailable)("Pending Embeddings Queue", () => {
     expect(names).toContain("last_error");
   });
 
+  it("migration 014 added the generation, item_failures and last_attempt_at columns", async () => {
+    const { query } = await import("../db/client.js");
+    const result = await query<Record<string, string | null>>(
+      `SELECT column_name, data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_name = 'pending_embeddings'
+         AND column_name IN ('generation', 'item_failures', 'last_attempt_at')
+       ORDER BY column_name`
+    );
+    expect(result.rows).toEqual([
+      { column_name: "generation", data_type: "bigint", is_nullable: "NO", column_default: "1" },
+      { column_name: "item_failures", data_type: "integer", is_nullable: "NO", column_default: "0" },
+      {
+        column_name: "last_attempt_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "YES",
+        column_default: null,
+      },
+    ]);
+  });
+
+  it("queueing an item again raises generation and resets the counters", async () => {
+    const { query } = await import("../db/client.js");
+    const { withTransaction } = await import("../db/changes.js");
+    const { enqueueEmbeddingInTx } = await import("../embeddings/queue.js");
+    const enqueue = () => withTransaction((client) => enqueueEmbeddingInTx(client, "task", "again"));
+    const row = async () =>
+      (
+        await query(
+          `SELECT id, generation, retry_count, item_failures, last_error, last_attempt_at
+           FROM pending_embeddings WHERE content_id = 'again'`
+        )
+      ).rows;
+
+    await enqueue();
+    const [first] = await row();
+    const reset = { retry_count: 0, item_failures: 0, last_error: null, last_attempt_at: null };
+    expect(first).toMatchObject({ generation: "1", ...reset });
+
+    await query(
+      `UPDATE pending_embeddings
+       SET retry_count = 4, item_failures = 3, last_error = 'x', last_attempt_at = now()
+       WHERE content_id = 'again'`
+    );
+    await enqueue();
+    expect(await row()).toEqual([{ id: first.id, generation: "2", ...reset }]);
+  });
+
   it("getPendingEmbeddingsCount returns the row count", async () => {
     const { query } = await import("../db/client.js");
     const { getPendingEmbeddingsCount } = await import("../embeddings/indexer.js");
