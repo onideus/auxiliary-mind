@@ -34,7 +34,7 @@ process.env.SYNC_BEARER_TOKEN = TOKEN;
 process.env.SYNC_CHANGES_MAX_LIMIT = "500";
 
 const { getClient, pool, query } = await import("../db/client.js");
-const { appendChange, withTransaction } = await import("../db/changes.js");
+const { CHANGE_LOG_LOCK, appendChange, withTransaction } = await import("../db/changes.js");
 const { runMigrations } = await import("../db/migrate.js");
 const { registerSyncRoutes } = await import("../sync/routes.js");
 
@@ -255,6 +255,87 @@ describe.skipIf(!pgAvailable)("GET /sync/changes delivers every change", () => {
       await new Puller().pull();
 
       await end(a);
+    });
+
+    it("delivers the rows below an open writer while it is open", async () => {
+      for (const id of ["one.json", "two.json", "three.json"]) await write(id);
+      const a = await begin();
+      await appendChange(a, "handoff", "a.json", "insert");
+      await write("b.json");
+
+      const client = new Puller();
+      await client.pull();
+
+      expect(client.received).toEqual(["one.json", "two.json", "three.json"]);
+    });
+
+    it("two writers that announce the same number do not wait for each other", async () => {
+      await write("one.json");
+      const a = await begin();
+      await a.query("SELECT pg_advisory_xact_lock_shared($1, 1)", [CHANGE_LOG_LOCK]);
+
+      // Announces 1 as well; waiting for a would time out.
+      await write("two.json");
+    });
+
+    it("locks of another database or with another first key hold nothing back", async () => {
+      await write("one.json");
+      const otherKey = await begin();
+      await otherKey.query("SELECT pg_advisory_xact_lock_shared(1, 0)");
+      const otherDatabase = new pg.Client({
+        host: PG_HOST,
+        port: parseInt(PG_PORT),
+        user: PG_USER,
+        password: PG_PASSWORD,
+        database: "postgres",
+      });
+      await otherDatabase.connect();
+      try {
+        await otherDatabase.query("SELECT pg_advisory_lock_shared($1, 0)", [CHANGE_LOG_LOCK]);
+        const client = new Puller();
+        await client.pull();
+        expect(client.received).toEqual(["one.json"]);
+      } finally {
+        await otherDatabase.end();
+      }
+    });
+
+    it("logs one warning when a writer stays open for a minute", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const now = vi.spyOn(Date, "now");
+      try {
+        await write("one.json");
+        const start = Date.now();
+        const a = await begin();
+        await appendChange(a, "handoff", "a.json", "insert");
+        const client = new Puller();
+        const pullAt = async (seconds: number) => {
+          now.mockReturnValue(start + seconds * 1000);
+          await client.pull();
+        };
+
+        await pullAt(0);
+        await pullAt(59);
+        expect(warn).not.toHaveBeenCalled();
+        await pullAt(60);
+        await pullAt(200);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0][0]).toContain("no change after 1:");
+
+        // The next long hold starts from zero and is logged again.
+        await end(a);
+        await pullAt(201);
+        const b = await begin();
+        await appendChange(b, "handoff", "b.json", "insert");
+        await pullAt(202);
+        await pullAt(261);
+        expect(warn).toHaveBeenCalledTimes(1);
+        await pullAt(262);
+        expect(warn).toHaveBeenCalledTimes(2);
+      } finally {
+        now.mockRestore();
+        warn.mockRestore();
+      }
     });
 
     // readChangesAfter runs three queries. These tests write in between, which

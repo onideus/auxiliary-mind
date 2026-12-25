@@ -82,6 +82,29 @@ export async function appendChange(
   return res.rows[0];
 }
 
+const LONG_HOLD_MS = 60_000;
+
+/** The number at which pulls are held back, since when, and whether that was logged. */
+let hold: { seq: string; since: number; logged: boolean } | null = null;
+
+/**
+ * Log once when a writer stays open for a minute or more: it holds back the
+ * later changes for every client, and nothing else shows it.
+ */
+function watchHold(seq: string | null): void {
+  if (seq === null) {
+    hold = null;
+  } else if (hold?.seq !== seq) {
+    hold = { seq, since: Date.now(), logged: false };
+  } else if (!hold.logged && Date.now() - hold.since >= LONG_HOLD_MS) {
+    hold.logged = true;
+    console.warn(
+      `[changes] Sync clients get no change after ${seq}: a database transaction has been open for a minute or more. ` +
+        `How to find it: "Sync foundation" in CLAUDE.md.`
+    );
+  }
+}
+
 /**
  * The changes after `cursor`, in the order of their numbers, without passing a
  * number whose writer has not finished. Rows that are held back come with a
@@ -111,6 +134,7 @@ export async function readChangesAfter(cursor: string, limit: number): Promise<C
         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
     [CHANGE_LOG_LOCK]
   );
+  watchHold(announced.rows[0].seq);
   // LEAST ignores the NULL of "no writer is active". Sort by `changes.seq`: a
   // bare `seq` is the output column, which is text, and 1000 would come before
   // 999.
