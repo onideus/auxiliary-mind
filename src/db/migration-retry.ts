@@ -14,14 +14,25 @@ export interface MigrationRetry {
   stop(): void;
 }
 
+export interface MigrationRetryOptions {
+  /** Recognises an error that another attempt cannot solve. */
+  isFinal?: (err: unknown) => boolean;
+  /** Called once with a final error; no further attempt is scheduled. */
+  onFinal?: (err: unknown) => void;
+  /** Reports a failed attempt that will be repeated, instead of the default log line. */
+  onFailed?: (err: unknown) => void;
+}
+
 /**
  * Run `migrate` after 60 seconds, then after twice the last wait, up to 15
- * minutes, until it succeeds; then run `onMigrated` once. The next attempt is
- * scheduled when the last one has ended, so two never overlap.
+ * minutes, until it succeeds or fails with a final error; after a success run
+ * `onMigrated` once. The next attempt is scheduled when the last one has ended,
+ * so two never overlap.
  */
 export function startMigrationRetry(
   migrate: () => Promise<void>,
-  onMigrated: () => Promise<void>
+  onMigrated: () => Promise<void>,
+  { isFinal, onFinal, onFailed }: MigrationRetryOptions = {}
 ): MigrationRetry {
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
@@ -37,11 +48,19 @@ export function startMigrationRetry(
       await migrate();
     } catch (err) {
       if (stopped) return;
+      if (isFinal?.(err)) {
+        onFinal?.(err);
+        return;
+      }
       const nextMs = Math.min(waitedMs * 2, MAX_WAIT_MS);
-      console.warn(
-        `[migrate] Migrations failed again, next attempt in ${nextMs / 60_000} min:`,
-        (err as Error).message
-      );
+      if (onFailed) {
+        onFailed(err);
+      } else {
+        console.warn(
+          `[migrate] Migrations failed again, next attempt in ${nextMs / 60_000} min:`,
+          (err as Error).message
+        );
+      }
       schedule(nextMs);
       return;
     }

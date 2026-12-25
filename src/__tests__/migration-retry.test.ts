@@ -122,4 +122,51 @@ describe("startMigrationRetry", () => {
     expect(onMigrated).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("ends the retries at a final error and calls the callback once", async () => {
+    const final = new Error("cannot be solved by trying again");
+    const migrate = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("database not available"))
+      .mockRejectedValue(final);
+    const onMigrated = vi.fn(async () => {});
+    const onFinal = vi.fn();
+    startMigrationRetry(migrate, onMigrated, { isFinal: (err) => err === final, onFinal });
+
+    await vi.advanceTimersByTimeAsync(120 * MINUTE);
+    expect(migrate).toHaveBeenCalledTimes(2);
+    expect(onFinal).toHaveBeenCalledTimes(1);
+    expect(onFinal).toHaveBeenCalledWith(final);
+    expect(onMigrated).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not call the callback for a final error that arrives after a stop", async () => {
+    const { migrate, ends } = controlledMigrate();
+    const onFinal = vi.fn();
+    const retry = startMigrationRetry(migrate, async () => {}, { isFinal: () => true, onFinal });
+    await vi.advanceTimersByTimeAsync(1 * MINUTE);
+
+    retry.stop();
+    ends[0].reject(new Error("final"));
+    await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(onFinal).not.toHaveBeenCalled();
+  });
+
+  it("reports each failed attempt through onFailed instead of its own line", async () => {
+    const failure = new Error("still down");
+    const onFailed = vi.fn();
+    const retry = startMigrationRetry(
+      async () => {
+        throw failure;
+      },
+      async () => {},
+      { onFailed }
+    );
+
+    await vi.advanceTimersByTimeAsync(3 * MINUTE);
+    expect(onFailed.mock.calls).toEqual([[failure], [failure]]);
+    expect(console.warn).not.toHaveBeenCalled();
+    retry.stop();
+  });
 });

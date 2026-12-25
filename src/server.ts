@@ -9,8 +9,16 @@ import { registerProvider } from "./entities/registry.js";
 import { createOllamaProviderFromConfig } from "./entities/providers/ollama.js";
 import { createApiProviderFromConfig } from "./entities/providers/api.js";
 import { ensureDataDir } from "./storage/json-store.js";
-import { runMigrations } from "./db/migrate.js";
+import { DatabaseNewerError, runMigrations } from "./db/migrate.js";
 import { startMigrationRetry, type MigrationRetry } from "./db/migration-retry.js";
+import {
+  databaseReadyMessage,
+  describeStartupProblem,
+  getDatabaseState,
+  isDatabaseConfigured,
+  isFinalStartupError,
+  newerDatabaseMessage,
+} from "./db/status.js";
 import { pool } from "./db/client.js";
 import { backfillHandoffChanges } from "./db/changes.js";
 import { isEmbeddingAvailable } from "./embeddings/client.js";
@@ -89,24 +97,33 @@ app.get("/health", async (c) => {
   });
 });
 
-// Readiness check — verifies the data directory is writable by round-tripping
-// a temp file. Same unauthenticated surface rules as /health apply.
-app.get("/health/ready", async (c) => {
-  let writable = true;
+async function isDataDirWritable(): Promise<boolean> {
   try {
     const probePath = join(config.dataDir, `.ready-probe-${randomUUID()}`);
     await writeFile(probePath, "ok", "utf-8");
     await unlink(probePath);
+    return true;
   } catch {
-    writable = false;
+    return false;
   }
+}
+
+// Readiness check — verifies the data directory is writable by round-tripping
+// a temp file, and asks the database for its state at the time of the request.
+// Same unauthenticated surface rules as /health apply, so `database` is one
+// word from a fixed list (DatabaseState): never a host, an error text or a
+// file name.
+app.get("/health/ready", async (c) => {
+  const [writable, database] = await Promise.all([isDataDirWritable(), getDatabaseState()]);
+  const ready = writable && (database === "ok" || database === "not_configured");
   return c.json(
     {
-      status: writable ? "ok" : "degraded",
+      status: ready ? "ok" : "degraded",
       writable,
+      database,
       uptime: Math.floor(process.uptime()),
     },
-    writable ? 200 : 503
+    ready ? 200 : 503
   );
 });
 
@@ -332,17 +349,31 @@ let httpServer: ReturnType<typeof serve>;
 let migrationRetry: MigrationRetry | undefined;
 let queueTimer: ReturnType<typeof startQueueTimer> | undefined;
 
+async function migrateAndReport(): Promise<void> {
+  console.log(databaseReadyMessage(await runMigrations()));
+}
+
+function logDatabaseProblem(err: unknown): void {
+  const { level, text } = describeStartupProblem(err, isDatabaseConfigured(process.env));
+  console[level](text);
+}
+
 async function main() {
   await ensureDataDir();
   let migrated = false;
+  let retryMigrations = false;
   try {
-    await runMigrations();
+    await migrateAndReport();
     migrated = true;
   } catch (err) {
-    console.warn(
-      "[startup] Postgres migrations skipped — database not available:",
-      (err as Error).message
-    );
+    if (err instanceof DatabaseNewerError) {
+      // The one database problem that stops startup: this version's writes
+      // would not fit the newer schema, and even handoffs write to the change log.
+      console.error(newerDatabaseMessage(err.unknownMigrations, version, "starting"));
+      process.exit(1);
+    }
+    logDatabaseProblem(err);
+    retryMigrations = !isFinalStartupError(err);
   }
 
   // Register entity extraction providers based on config
@@ -397,11 +428,32 @@ async function main() {
   // be no queue to write to; the retry below does this when they succeed.
   if (migrated) {
     await reconcileIndexQueue();
-  } else {
-    migrationRetry = startMigrationRetry(runMigrations, async () => {
-      await reconcileIndexQueue();
-      await workQueueOnce();
-    });
+  } else if (retryMigrations) {
+    migrationRetry = startMigrationRetry(
+      migrateAndReport,
+      async () => {
+        await reconcileIndexQueue();
+        await workQueueOnce();
+      },
+      {
+        isFinal: isFinalStartupError,
+        onFinal: (err) => {
+          if (err instanceof DatabaseNewerError) {
+            console.error(newerDatabaseMessage(err.unknownMigrations, version, "running"));
+            void shutdown("newer database found", 1);
+          } else {
+            logDatabaseProblem(err);
+          }
+        },
+        onFailed: (err) => {
+          // "No database configured" is said once, at startup. A deployment
+          // that uses only handoffs would otherwise log it every 15 minutes.
+          if (describeStartupProblem(err, isDatabaseConfigured(process.env)).level !== "info") {
+            logDatabaseProblem(err);
+          }
+        },
+      }
+    );
   }
 
   httpServer = serve(
@@ -426,16 +478,16 @@ async function main() {
 }
 
 // Graceful shutdown — close HTTP server and drain pg pool on container stop
-async function shutdown(signal: string) {
-  console.log(`[shutdown] ${signal} received, draining...`);
+async function shutdown(reason: string, exitCode = 0) {
+  console.log(`[shutdown] ${reason}, draining...`);
   migrationRetry?.stop();
   queueTimer?.stop();
   httpServer?.close();
   await pool.end();
-  process.exit(0);
+  process.exit(exitCode);
 }
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM received"));
+process.on("SIGINT", () => shutdown("SIGINT received"));
 
 main().catch((err) => {
   console.error(err);
