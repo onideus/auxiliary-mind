@@ -1,10 +1,10 @@
 {
   "format": 1,
   "set": "synthetic",
-  "set_sha256": "5548a5beb82318fb5b5e6ac06ed62e3f0ba1dc3567b304c85ff8c5d4658ac804",
+  "set_sha256": "6efec0f14898f806d4b59752ff3a7b1869207e8741c900b51ed0cf671de49f9f",
   "mode": "wiring",
-  "commit": "803fe51e4508ac720d6a2ae7542e99bd9be8d880",
-  "measured_at": "2026-12-25T00:11:35.527Z",
+  "commit": "29795dd2f34838d5152b8a32839544c592e48d4a",
+  "measured_at": "2026-12-25T00:20:12.133Z",
   "tools": {
     "main": "search_context",
     "keyword": [
@@ -16,19 +16,19 @@
   "embedding_model": "stand-in",
   "totals": {
     "main": {
-      "recall_at_1": 0.6739,
-      "recall_at_5": 0.7826,
-      "recall_at_10": 0.8261,
-      "mrr": 0.7464,
+      "recall_at_1": 0.6458,
+      "recall_at_5": 0.75,
+      "recall_at_10": 0.7917,
+      "mrr": 0.7153,
       "no_record": 0.2,
       "clean": 0.6667,
       "answer_shown": 0.4
     },
     "keyword": {
-      "recall_at_1": 0.6304,
-      "recall_at_5": 0.6522,
-      "recall_at_10": 0.6522,
-      "mrr": 0.6522,
+      "recall_at_1": 0.6458,
+      "recall_at_5": 0.6667,
+      "recall_at_10": 0.6667,
+      "mrr": 0.6667,
       "no_record": 1,
       "clean": 1,
       "answer_shown": 1
@@ -503,6 +503,26 @@
       "keyword": {
         "ranks": [
           null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "rank-1",
+      "kind": "rank",
+      "main": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
         ],
         "no_record": null,
         "clean": null,

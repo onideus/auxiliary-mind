@@ -1,10 +1,10 @@
 {
   "format": 1,
   "set": "synthetic",
-  "set_sha256": "5548a5beb82318fb5b5e6ac06ed62e3f0ba1dc3567b304c85ff8c5d4658ac804",
+  "set_sha256": "6efec0f14898f806d4b59752ff3a7b1869207e8741c900b51ed0cf671de49f9f",
   "mode": "keyword",
-  "commit": "07e2e270d544397fb601e2d98947e7b22726835d",
-  "measured_at": "2026-12-24T23:33:19.450Z",
+  "commit": "29795dd2f34838d5152b8a32839544c592e48d4a",
+  "measured_at": "2026-12-25T00:19:45.146Z",
   "tools": {
     "main": "search_context",
     "keyword": [
@@ -17,10 +17,10 @@
   "totals": {
     "main": null,
     "keyword": {
-      "recall_at_1": 0.6304,
-      "recall_at_5": 0.6522,
-      "recall_at_10": 0.6522,
-      "mrr": 0.6522,
+      "recall_at_1": 0.6458,
+      "recall_at_5": 0.6667,
+      "recall_at_10": 0.6667,
+      "mrr": 0.6667,
       "no_record": 1,
       "clean": 1,
       "answer_shown": 1
@@ -330,6 +330,19 @@
       "keyword": {
         "ranks": [
           null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "rank-1",
+      "kind": "rank",
+      "main": null,
+      "keyword": {
+        "ranks": [
+          1
         ],
         "no_record": null,
         "clean": null,
