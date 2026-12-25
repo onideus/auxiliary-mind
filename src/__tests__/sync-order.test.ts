@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import pg from "pg";
 import type { PoolClient } from "pg";
@@ -255,6 +255,52 @@ describe.skipIf(!pgAvailable)("GET /sync/changes delivers every change", () => {
       await new Puller().pull();
 
       await end(a);
+    });
+
+    // readChangesAfter runs three queries. These tests write in between, which
+    // is what fixes their order.
+    describe.each([1, 2])("a write right after query %i of a pull", (position) => {
+      /** Pull until done; `act` runs once, after the query at `position`. */
+      async function pullAndAct(client: Puller, act: () => Promise<void>): Promise<void> {
+        const original = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>;
+        let queries = 0;
+        const spy = vi.spyOn(pool, "query").mockImplementation((async (...args: unknown[]) => {
+          const result = await original(...args);
+          if (++queries === position) await act();
+          return result;
+        }) as never);
+        try {
+          await client.pull();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(queries).toBeGreaterThanOrEqual(3);
+      }
+
+      it("one appends and stays open, another commits after it", async () => {
+        const client = new Puller();
+        let a: PoolClient | undefined;
+        await pullAndAct(client, async () => {
+          a = await begin();
+          await appendChange(a, "handoff", "a.json", "insert");
+          await write("b.json");
+        });
+        await end(a!);
+        await client.pull();
+
+        expect(client.received).toEqual(["a.json", "b.json"]);
+      });
+
+      it("one that was open before the pull commits", async () => {
+        const client = new Puller();
+        const a = await begin();
+        await appendChange(a, "handoff", "a.json", "insert");
+        await write("b.json");
+        await pullAndAct(client, () => end(a));
+        await client.pull();
+
+        expect(client.received).toEqual(["a.json", "b.json"]);
+      });
     });
 
     it("three writers and a client that never pauses: every id exactly once", async () => {
