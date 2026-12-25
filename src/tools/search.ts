@@ -359,14 +359,21 @@ const INDEX_NOTICE =
   "Some saved items are not indexed yet, so results may miss recent items or show older text; " +
   "read an item with its get_ tool before relying on it.";
 
+/** Stuck items stay as they are until someone acts, so what search shows of them is wrong for long. */
+const stuckNotice = (stuck: number): string =>
+  `${stuck} saved item${stuck === 1 ? " has" : "s have"} failed to be indexed several times: ` +
+  "missing from results, or shown with older text, until that is fixed; " +
+  "read an item with its get_ tool before relying on it.";
+
 /** Response fields that say the index is behind; none when nothing is queued or it is unknown. */
 function indexStatusFields(counts: QueueCounts | null): Record<string, unknown> {
   if (!counts || counts.pending === 0) return {};
   const { pending, stuck } = counts;
-  return {
-    index_status: { pending, stuck },
-    ...(pending > stuck ? { index_notice: INDEX_NOTICE } : {}),
-  };
+  const notices = [
+    ...(pending > stuck ? [INDEX_NOTICE] : []),
+    ...(stuck > 0 ? [stuckNotice(stuck)] : []),
+  ];
+  return { index_status: { pending, stuck }, index_notice: notices.join(" ") };
 }
 
 const SEARCH_CONTEXT_DESCRIPTION = `Semantic search across handoffs, tasks, notes and artifacts: the primary search. With the embedding server down it returns EMBEDDING_UNAVAILABLE: use search_tasks.

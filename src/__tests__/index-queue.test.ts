@@ -1457,7 +1457,7 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(response).not.toHaveProperty("index_notice");
     });
 
-    it("counts a stuck item without the notice, also when nothing is found", async () => {
+    it("counts a stuck item and says what that means, also when nothing is found", async () => {
       await pushItem("note", TITLE);
       await indexNow();
       await makeStuck(await pushItem("note", "Stuck"));
@@ -1465,8 +1465,36 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
         const { response } = await search(args);
         expect(response.total).toBe(total);
         expect(response.index_status).toEqual({ pending: 1, stuck: 1 });
-        expect(response).not.toHaveProperty("index_notice");
+        expect(response.index_notice).toContain("1 saved item has failed to be indexed several times");
+        expect(response.index_notice).not.toContain("not indexed yet");
       }
+    });
+
+    it("does not return the old text of a stuck item without a warning", async () => {
+      const id = await pushItem("note", TITLE);
+      await indexNow();
+      stub.answerFor("Too long", { status: 413 });
+      await pushApplied({ entity_type: "note", entity_id: id, op: "update", payload: { title: "Too long" } });
+      for (let i = 0; i < 5; i++) await queue.drainPendingEmbeddings();
+
+      const { response } = await search();
+      expect(response.results[0]).toMatchObject({ content_id: id, content_text: TITLE });
+      expect(response.index_status).toEqual({ pending: 1, stuck: 1 });
+      expect(response.index_notice).toContain("shown with older text");
+    });
+
+    it("queues and indexes a handoff that the database refused before", async () => {
+      let filename = "";
+      await withSql(
+        "ALTER TABLE pending_embeddings RENAME TO pending_embeddings_away",
+        "ALTER TABLE pending_embeddings_away RENAME TO pending_embeddings",
+        async () => {
+          filename = (await saved("create_handoff", handoffBody("Saved during an outage."))).filename;
+        }
+      );
+      const { response } = await search();
+      expect(response).not.toHaveProperty("index_status");
+      expect(await isIndexed(filename, "Saved during an outage.")).toBe(true);
     });
 
     it("waits a moment for a slow item, then says that the index is behind", async () => {
