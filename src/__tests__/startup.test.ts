@@ -269,7 +269,7 @@ describe.skipIf(!pgAvailable)("a database from a newer version", { timeout: 60_0
 
     const output = server.output();
     expect(output).toContain("[startup] Not starting:");
-    expect(output).toContain("[startup] No data was changed.");
+    expect(output).toContain("[startup] This start changed no data.");
     expect(output).toContain(NEWER);
     expect(output).toContain("docs/upgrading.md");
     expect(output).not.toMatch(/^\s+at /m);
@@ -295,7 +295,7 @@ describe.skipIf(!pgAvailable)("a database from a newer version", { timeout: 60_0
     const output = server.output();
     expect(output).toContain("[startup] Stopping:");
     expect(output).toContain("[startup] This server was already running.");
-    expect(output).not.toContain("No data was changed");
+    expect(output).not.toContain("changed no data");
     expect(output).toContain("[shutdown] ");
     // No attempt was scheduled after the message.
     expect(output.slice(output.indexOf("[startup] Stopping:"))).not.toMatch(ATTEMPTS);

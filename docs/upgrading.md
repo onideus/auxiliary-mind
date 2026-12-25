@@ -69,7 +69,12 @@ earliest, and can write to the newer database until then.
 If the app stops, and its log says
 `this database was used by a newer version`, the newer version has changed the
 database in a way that the older one does not know. With the restart policy of
-the compose files the message repeats in the log. You have two ways on:
+the compose files the message repeats in the log. Each start changes no data. But
+look further up in the log for `Stopping: this database was used by a newer
+version`: if it is there, the older version was already running when it found out,
+and may have written to the database before that.
+
+You have two ways on:
 
 - **Start the newer version again.** Nothing is lost.
 - **Restore the backup you made before upgrading.** Anything saved after the
@@ -87,12 +92,15 @@ cp -a before-upgrade-handoffs data/handoffs
 docker compose up -d
 ```
 
-Keep `after-upgrade-handoffs` until you are sure that you do not need it. If you
+As with the backup, `mv` and `cp` may need `sudo`. Keep `after-upgrade-handoffs` until you are sure that you do not need it. If you
 want to keep what the database holds now, dump it under another name before
 `dropdb`.
 
 Good to know:
 
+- Never run two versions on one database. The check is made when a server starts;
+  one that is already running goes on writing after a newer version has upgraded
+  its database. Only its ready check tells you.
 - An export made by the newer version cannot be imported into the older one.
 - Versions released before this check start anyway on a newer database, and then
   fail on some writes. For those, restore the backup; do not rely on the version

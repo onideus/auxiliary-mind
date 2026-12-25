@@ -115,11 +115,11 @@ describe("newerDatabaseMessage", () => {
   const seven = ["1.sql", "2.sql", "3.sql", "4.sql", "5.sql", "6.sql", "7.sql"];
   const HOW_TO = "[startup] How to: https://github.com/onideus/auxiliary-mind/blob/main/docs/upgrading.md";
 
-  it("says at startup that no data was changed", () => {
+  it("says at startup only that this start changed no data", () => {
     expect(newerDatabaseMessage(["014_example.sql"], "1.0.0", "starting").split("\n")).toEqual([
       "[startup] Not starting: this database was used by a newer version of Auxiliary Mind.",
       "[startup] It has 1 migration(s) that version 1.0.0 does not know: 014_example.sql",
-      "[startup] No data was changed. Run the newer version again, or restore the backup you made before upgrading.",
+      "[startup] This start changed no data. Run the newer version again, or restore the backup you made before upgrading.",
       HOW_TO,
     ]);
   });

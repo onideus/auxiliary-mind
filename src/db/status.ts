@@ -89,7 +89,9 @@ const UPGRADING_URL = "https://github.com/onideus/auxiliary-mind/blob/main/docs/
 const MAX_NAMES = 5;
 
 /**
- * Why the server stops on a newer database. "starting": nothing has run yet.
+ * Why the server stops on a newer database. "starting": nothing has run yet,
+ * but an earlier run may have written to the database before a restart policy
+ * started this one, so the message speaks only of this start.
  * "running": the database was reachable only after the server had started, so
  * tools may have written to it before the check.
  */
@@ -105,7 +107,7 @@ export function newerDatabaseMessage(
     `${when === "starting" ? "Not starting" : "Stopping"}: this database was used by a newer version of Auxiliary Mind.`,
     `It has ${unknown.length} migration(s) that version ${version} does not know: ${names}${more}`,
     ...(when === "starting"
-      ? [`No data was changed. ${goBack}`]
+      ? [`This start changed no data. ${goBack}`]
       : [
           "This server was already running. Anything saved since the database came back " +
             `was written by version ${version}; check it before you rely on it.`,
