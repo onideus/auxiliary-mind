@@ -477,11 +477,20 @@ async function main() {
   void workQueueOnce();
 }
 
-// Graceful shutdown — close HTTP server and drain pg pool on container stop
+const SHUTDOWN_LIMIT_MS = 5_000;
+
+// Graceful shutdown — close HTTP server and drain pg pool on container stop,
+// or when the database turns out to be from a newer version
 async function shutdown(reason: string, exitCode = 0) {
   console.log(`[shutdown] ${reason}, draining...`);
   migrationRetry?.stop();
   queueTimer?.stop();
+  // pool.end() waits for every query, and one can wait on a lock for ever. An
+  // open transaction is rolled back.
+  setTimeout(() => {
+    console.warn("[shutdown] Database still busy, stopping without waiting for it");
+    process.exit(exitCode);
+  }, SHUTDOWN_LIMIT_MS);
   httpServer?.close();
   await pool.end();
   process.exit(exitCode);

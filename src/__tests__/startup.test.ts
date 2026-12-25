@@ -302,6 +302,48 @@ describe.skipIf(!pgAvailable)("a database from a newer version", { timeout: 60_0
     expect(await recordedNames(PG_DATABASE_LATE)).not.toContain(LAST_SHIPPED);
   });
 
+  it("stops even while a query hangs", async () => {
+    await recreateDatabase(PG_DATABASE_LATE);
+    const connect = async () => {
+      const client = new pg.Client({ ...PG_CONNECTION, database: PG_DATABASE_LATE });
+      client.on("error", () => {});
+      await client.connect();
+      return client;
+    };
+    const [migrationsLock, tasksLock] = [await connect(), await connect()];
+    try {
+      await migrationsLock.query("CREATE TABLE _migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT now())");
+      await migrationsLock.query("INSERT INTO _migrations (filename) VALUES ($1)", [NEWER]);
+      await migrationsLock.query("CREATE TABLE tasks (id INT)");
+      await migrationsLock.query("BEGIN; LOCK TABLE _migrations");
+      await tasksLock.query("BEGIN; LOCK TABLE tasks");
+
+      // Unreachable at the start, then reachable with both tables locked: the
+      // next attempt waits until the tool call is waiting too.
+      await sql("postgres", `ALTER DATABASE ${PG_DATABASE_LATE} ALLOW_CONNECTIONS false`);
+      const server = start({ ...PG_ENV, PGDATABASE: PG_DATABASE_LATE, ...WITH_PRELOAD });
+      await until("the server", isListening);
+      await sql("postgres", `ALTER DATABASE ${PG_DATABASE_LATE} ALLOW_CONNECTIONS true`);
+      listTasks().catch(() => {});
+      await until("the hanging query", async () => {
+        const waiting = await sql(
+          "postgres",
+          `SELECT 1 FROM pg_stat_activity
+           WHERE datname = $1 AND wait_event_type = 'Lock' AND query ~ 'FROM tasks'`,
+          [PG_DATABASE_LATE]
+        );
+        return waiting.length > 0;
+      });
+      await migrationsLock.query("COMMIT");
+
+      await until("the exit", () => server.proc.exitCode !== null);
+      expect(server.proc.exitCode).toBe(1);
+      expect(server.output()).toContain("[startup] Stopping:");
+    } finally {
+      await Promise.all([migrationsLock.end(), tasksLock.end()]);
+    }
+  });
+
   it("does not stop a running server when the late database is an ordinary one", async () => {
     await sql("postgres", `DROP DATABASE IF EXISTS ${PG_DATABASE_LATE} WITH (FORCE)`);
     const server = start({ ...PG_ENV, PGDATABASE: PG_DATABASE_LATE, ...WITH_PRELOAD });
