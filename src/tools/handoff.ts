@@ -487,12 +487,17 @@ function hasAnyContent(args: Record<string, unknown>, fields: readonly string[])
 // ── Tool Registration ──────────────────────────────────────────────
 
 export function registerHandoffTools(mcpServer: McpServer): void {
+  // Both tools add a handoff and keep the others, unless the settings make a
+  // save delete or overwrite one for good.
+  const updateKind = config.retentionCount > 0 ? "change" : "add";
+  const createKind = config.compactionMode === "in-place" ? "change" : updateKind;
+
   // ── create_handoff ─────────────────────────────────────────────
   registerTool(
     mcpServer,
     "create_handoff",
     STORE_HANDOFF_DESCRIPTION,
-    "add",
+    createKind,
     {
       operational_state: z
         .object({
@@ -721,7 +726,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
     mcpServer,
     "update_handoff",
     PATCH_HANDOFF_DESCRIPTION,
-    "add",
+    updateKind,
     {
       operational_state: z
         .record(z.string(), z.string().optional())

@@ -129,17 +129,22 @@ function invalidArguments(
 /**
  * What a tool does to the store, published as MCP tool hints. The protocol
  * reads a missing readOnlyHint as false and a missing openWorldHint as true.
- * So every tool that touches only this store says `openWorldHint: false`, and
- * `add-external`, which also sends text to a model, says nothing.
+ * So every tool whose own work stays in this store says `openWorldHint: false`,
+ * and `add-external`, which exists to send text to a model, says nothing. The
+ * hint does not cover ENTITY_EXTRACTION_ENABLED, which has the server send saved
+ * notes and handoffs to the extraction provider in the background.
  */
 const TOOL_HINTS = {
   /** Changes nothing. */
   read: { readOnlyHint: true, openWorldHint: false },
-  /** Adds a record; existing ones stay as they are. */
+  /**
+   * Adds a record or text; nothing is lost. A save may still compact the
+   * previous handoff, with a copy of the original kept on disk.
+   */
   add: { destructiveHint: false, openWorldHint: false },
   /** `add`, for a tool that also sends stored text to a model. */
   "add-external": { destructiveHint: false },
-  /** Changes or deletes existing records. */
+  /** Overwrites or deletes existing records. */
   change: { destructiveHint: true, openWorldHint: false },
 } as const satisfies Record<string, ToolAnnotations>;
 

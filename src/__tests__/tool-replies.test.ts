@@ -264,6 +264,29 @@ describe("tools/list", () => {
     expect(published).toEqual({ ...HINTS, ...Object.fromEntries(aliases) });
   });
 
+  it.each([
+    [{ retentionCount: 5 }, CHANGE, CHANGE],
+    [{ compactionMode: "in-place" }, CHANGE, ADD],
+    [{ compactionMode: "off" }, ADD, ADD],
+  ])("with %j, saving a handoff is as destructive as the setting makes it", async (settings, create, update) => {
+    const mutableConfig = config as { retentionCount: number; compactionMode: string };
+    const { retentionCount, compactionMode } = mutableConfig;
+    Object.assign(mutableConfig, settings);
+    try {
+      const listed = await listToolsInMemory(ALL_TOOLS);
+      const hints = Object.fromEntries(listed.map((t) => [t.name, t.annotations]));
+      expect(hints).toMatchObject({
+        create_handoff: create,
+        store_handoff: create,
+        update_handoff: update,
+        patch_handoff: update,
+        create_note: ADD,
+      });
+    } finally {
+      Object.assign(mutableConfig, { retentionCount, compactionMode });
+    }
+  });
+
   it("publishes strict schemas without a $schema line", () => {
     for (const tool of tools) {
       expect(tool.inputSchema, tool.name).toHaveProperty("additionalProperties", false);
