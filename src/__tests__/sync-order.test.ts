@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import pg from "pg";
+import type { PoolClient } from "pg";
+import type { EntityType } from "../db/changes.js";
 
 /**
  * GET /sync/changes: a client that follows `next_cursor` gets every change.
@@ -31,7 +33,7 @@ process.env.PGPASSWORD = PG_PASSWORD;
 process.env.SYNC_BEARER_TOKEN = TOKEN;
 process.env.SYNC_CHANGES_MAX_LIMIT = "500";
 
-const { pool, query } = await import("../db/client.js");
+const { getClient, pool, query } = await import("../db/client.js");
 const { appendChange, withTransaction } = await import("../db/changes.js");
 const { runMigrations } = await import("../db/migrate.js");
 const { registerSyncRoutes } = await import("../sync/routes.js");
@@ -111,6 +113,30 @@ async function emptyLog(): Promise<void> {
   await query("TRUNCATE changes RESTART IDENTITY CASCADE");
 }
 
+// Transactions that a test holds open. Closed after each test, also when it
+// fails, because one that stays open would block the TRUNCATE of the next.
+const openTransactions = new Set<PoolClient>();
+
+async function begin(): Promise<PoolClient> {
+  const client = await getClient();
+  openTransactions.add(client);
+  await client.query("BEGIN");
+  return client;
+}
+
+async function end(client: PoolClient, how: "COMMIT" | "ROLLBACK" = "COMMIT"): Promise<void> {
+  await client.query(how);
+  openTransactions.delete(client);
+  client.release();
+}
+
+/** One write in a transaction of its own. */
+async function write(id: string, type: EntityType = "handoff"): Promise<void> {
+  await withTransaction((client) => appendChange(client, type, id, "insert"));
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 // ── Tests ────────────────────────────────────────────────────────────
 
 describe.skipIf(!pgAvailable)("GET /sync/changes delivers every change", () => {
@@ -124,9 +150,7 @@ describe.skipIf(!pgAvailable)("GET /sync/changes delivers every change", () => {
 
     beforeAll(async () => {
       await emptyLog();
-      for (const id of written) {
-        await withTransaction((client) => appendChange(client, "handoff", id, "insert"));
-      }
+      for (const id of written) await write(id);
     }, 60_000);
 
     it.each([3, 7, 100, 500])(
@@ -140,5 +164,129 @@ describe.skipIf(!pgAvailable)("GET /sync/changes delivers every change", () => {
       },
       60_000
     );
+  });
+
+  describe("writes that overlap", () => {
+    beforeEach(emptyLog);
+
+    afterEach(async () => {
+      for (const client of openTransactions) await end(client, "ROLLBACK");
+    });
+
+    describe.each<{ type: EntityType; first: string; second: string }>([
+      { type: "handoff", first: "first.json", second: "second.json" },
+      ...(["note", "task", "artifact"] as const).map((type) => ({
+        type,
+        first: "00000000-0000-4000-8000-000000000001",
+        second: "00000000-0000-4000-8000-000000000002",
+      })),
+    ])("$type", ({ type, first, second }) => {
+      it("delivers both when the client pulls between two commits", async () => {
+        await write("earlier.json");
+        const client = new Puller();
+        await client.pull();
+
+        const a = await begin();
+        const b = await begin();
+        await appendChange(a, type, first, "insert");
+        await appendChange(b, type, second, "delete");
+        await end(b);
+        await client.pull();
+        await end(a);
+        await client.pull();
+
+        expect(client.received).toEqual(["earlier.json", first, second]);
+      });
+
+      it("delivers both when the transaction that began first appends last", async () => {
+        await write("earlier.json");
+        const client = new Puller();
+        await client.pull();
+
+        const a = await begin();
+        const b = await begin();
+        // Gives b the lower transaction id, although its change comes second.
+        await b.query("SELECT pg_current_xact_id()");
+        await appendChange(a, type, first, "insert");
+        await appendChange(b, type, second, "delete");
+        await end(b);
+        await client.pull();
+        await end(a);
+        await client.pull();
+
+        expect(client.received).toEqual(["earlier.json", first, second]);
+      });
+    });
+
+    it("delivers the first two rows of an empty log", async () => {
+      const client = new Puller();
+      const a = await begin();
+      const b = await begin();
+      await appendChange(a, "handoff", "a.json", "insert");
+      await appendChange(b, "handoff", "b.json", "insert");
+      await end(b);
+      await client.pull();
+      await end(a);
+      await client.pull();
+
+      expect(client.received).toEqual(["a.json", "b.json"]);
+    });
+
+    it("a rolled-back write and an open transaction without a change hold nothing back", async () => {
+      const idle = await begin();
+      await idle.query("SELECT pg_current_xact_id()");
+      const undone = await begin();
+      await appendChange(undone, "handoff", "undone.json", "insert");
+      await end(undone, "ROLLBACK");
+      await write("kept.json");
+
+      const client = new Puller();
+      await client.pull();
+
+      expect(client.received).toEqual(["kept.json"]);
+    });
+
+    it("an open transaction with a change makes no other write or pull wait", async () => {
+      const a = await begin();
+      await appendChange(a, "handoff", "a.json", "insert");
+
+      // Both must finish while a is open; waiting for it would time out.
+      await write("b.json");
+      await new Puller().pull();
+
+      await end(a);
+    });
+
+    it("three writers and a client that never pauses: every id exactly once", async () => {
+      const written: string[] = [];
+      let writing = true;
+
+      const writer = async (name: string) => {
+        for (let i = 0; i < 150; i++) {
+          const ids = [`${name}-${i}.json`];
+          if (i % 3 === 0) ids.push(`${name}-${i}-more.json`);
+          await withTransaction(async (client) => {
+            for (const id of ids) await appendChange(client, "handoff", id, "insert");
+            await sleep(Math.random() * 8);
+          });
+          written.push(...ids);
+        }
+      };
+
+      const client = new Puller();
+      const reader = (async () => {
+        while (writing) await client.pull(7);
+      })();
+      try {
+        await Promise.all([writer("x"), writer("y"), writer("z")]);
+      } finally {
+        writing = false;
+        await reader;
+      }
+      await client.pull(7);
+
+      expect(written).toHaveLength(600);
+      expect([...client.received].sort()).toEqual([...written].sort());
+    }, 60_000);
   });
 });
