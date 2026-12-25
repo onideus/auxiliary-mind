@@ -58,7 +58,7 @@
     {"id": "scope-2", "kind": "scope", "query": "ladder", "expect": ["ladder-home"], "scope": "personal", "forbid": ["ladder-work"]},
     {"id": "scope-3", "kind": "scope", "query": "paint", "expect": ["paint-home"], "scope": "personal", "forbid": ["paint-work"]},
     {"id": "scope-4", "kind": "scope", "query": "ladder", "expect": ["ladder-work", "ladder-home"]},
-    {"id": "alias-1", "kind": "alias", "query": "SLB budget", "expect": ["bench-budget"]},
+    {"id": "alias-1", "kind": "alias", "query": "SLB", "expect": ["bench-budget"]},
     {"id": "rank-1", "kind": "rank", "query": "foundry", "expect": ["handbook"]},
     {"id": "handoff-1", "kind": "handoff", "query": "harbour beacon fuse", "expect": ["handoff-1"]},
     {"id": "none-1", "kind": "no-record", "query": "zeppelin hangar lease", "expect": []},

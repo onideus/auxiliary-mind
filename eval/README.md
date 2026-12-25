@@ -61,7 +61,7 @@ Reports of different sets, modes or versions of the set file are refused. Keywor
 
 The main search needs an embedding server, so keyword mode does not measure it at all. Wiring mode starts a stand-in that has no model: a vector is the count of a text's words, so texts that share words are near each other and the same text gives the same vector on every machine. The main search then runs with everything around the model: filters, redirects, joins, aliases and cut-offs.
 
-It shows that the main search still filters, joins and cuts as before. It says nothing about how well a real model finds things. Never compare a wiring report with a full one, and never commit a full baseline made with a stand-in. `EMBEDDING_*`, `RERANKER_*` and `ENTITY_GRAPH_*` are ignored in this mode.
+It shows that the main search still works around the model as before. It says nothing about how well a real model finds things. It also does not notice changes to the type and date filters, the removal of duplicates, a result text cut somewhat shorter, or the `search_query:` mark that a real model depends on. Never compare a wiring report with a full one, and never commit a full baseline made with a stand-in. `EMBEDDING_*`, `RERANKER_*` and `ENTITY_GRAPH_*` are ignored in this mode.
 
 ## Your own set
 
@@ -92,8 +92,8 @@ The report and the output hold case ids, ranks, rates and tool names, and no que
 
 ## Rules for changes
 
-1. **A change to search** runs the compare against both baselines. If it wins some cases and loses others on purpose, it commits new baselines and names the lost cases in its pull request.
-2. **A change to the set** goes in its own commit, before the search change, with new baselines measured on unchanged search code.
+1. **A change to search** runs the compare against both baselines. If it wins some cases and loses others on purpose, it commits new baselines and names the lost cases in its pull request. A change made for a real model, such as another similarity threshold, may commit a new wiring baseline too, with its reason.
+2. **A change to the set** goes in its own commit, before the search change, with new baselines measured on unchanged search code. Keep the set under 40 records: past that, the vector index can leave records out, and wiring mode can fail by chance.
 
 New baselines are written with `--out` in place of `--compare` in the two commands above.
 

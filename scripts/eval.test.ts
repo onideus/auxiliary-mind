@@ -649,7 +649,7 @@ describe.skipIf(!databasesBefore)("eval runs with a server and Postgres", () => 
   );
 
   // A terminal sends Ctrl-C to the whole process group, and tsx passes it on once more.
-  it.skipIf(process.platform === "win32").each(["SIGINT", "SIGHUP"] as const)(
+  it.skipIf(process.platform === "win32").each(["SIGINT", "SIGHUP", "SIGQUIT"] as const)(
     "removes its database after %s and does not exit as measured",
     async (signal) => {
       const { child, done } = startEval(["--mode", "keyword"], { detached: true });
