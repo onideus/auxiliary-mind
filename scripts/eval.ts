@@ -347,6 +347,17 @@ async function createDatabase(): Promise<string> {
       `cannot create a database on the Postgres server that the PG* variables name: ${(err as Error).message || (err as { code?: string }).code}`
     );
   }
+  // A connection pooler can open one fixed database whatever name it is asked for.
+  // Then the server would migrate that database, and the records would go into it.
+  const reached = await withDatabase(database, async (client) => {
+    const { rows } = await client.query<{ name: string }>("SELECT current_database() AS name");
+    return rows[0]?.name;
+  });
+  if (reached !== database) {
+    throw new UnmeasuredError(
+      "the PG* variables lead to a proxy that opens another database than the one asked for; connect to Postgres directly"
+    );
+  }
   return database;
 }
 

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
@@ -73,7 +73,7 @@ function startEval(
 
 const runEval = (...params: Parameters<typeof startEval>) => startEval(...params).done;
 
-async function listen(server: http.Server): Promise<string> {
+async function listen(server: net.Server): Promise<string> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
@@ -441,17 +441,43 @@ describe("eval local run", () => {
 
 // ── With Postgres ────────────────────────────────────────────────
 
-async function evalDatabases(): Promise<string[]> {
-  const client = new pg.Client({ database: "postgres", connectionTimeoutMillis: 3_000 });
+async function query(sql: string, database = "postgres"): Promise<unknown[]> {
+  const client = new pg.Client({ database, connectionTimeoutMillis: 3_000 });
   try {
     await client.connect();
-    const { rows } = await client.query<{ datname: string }>(
-      "SELECT datname FROM pg_database WHERE datname LIKE 'auxmind\\_eval\\_%' ORDER BY datname"
-    );
-    return rows.map(({ datname }) => datname);
+    return (await client.query({ text: sql, rowMode: "array" })).rows.flat();
   } finally {
     await client.end().catch(() => {});
   }
+}
+
+const evalDatabases = () =>
+  query("SELECT datname::text FROM pg_database WHERE datname LIKE 'auxmind\\_eval\\_%' ORDER BY datname") as Promise<
+    string[]
+  >;
+
+/** A proxy in front of Postgres that can change what the client sends. */
+async function startPostgresProxy(change: (message: string) => string | Promise<string>) {
+  const server = net.createServer((client) => {
+    const upstream = net.connect(Number(process.env.PGPORT ?? 5432), process.env.PGHOST ?? "localhost");
+    client.on("error", () => upstream.destroy()).on("close", () => upstream.destroy());
+    upstream.on("error", () => client.destroy()).on("close", () => client.destroy());
+    upstream.on("data", (chunk) => client.write(chunk));
+    let first = true;
+    let sending = Promise.resolve();
+    client.on("data", (chunk) => {
+      const isFirst = first;
+      first = false;
+      sending = sending.then(async () => {
+        const changed = Buffer.from(await change(chunk.toString("latin1")), "latin1");
+        // The first message starts with its own length.
+        if (isFirst) changed.writeInt32BE(changed.length, 0);
+        upstream.write(changed);
+      });
+    });
+  });
+  const port = new URL(await listen(server)).port;
+  return { env: { PGHOST: "127.0.0.1", PGPORT: port }, close: () => void server.close() };
 }
 
 const databasesBefore = await evalDatabases().catch(() => null);
@@ -554,6 +580,26 @@ describe.skipIf(!databasesBefore)("eval runs with a server and Postgres", () => 
       expect(output).toContain("main superseded-1: clean was true, is not now");
       expect(code).toBe(1);
       expect(await evalDatabases()).toEqual(databasesBefore);
+    },
+    POSTGRES_TIMEOUT
+  );
+
+  it(
+    "writes nothing when the connection leads to another database",
+    async () => {
+      const other = `evaltest_other_${process.pid}`;
+      await query(`CREATE DATABASE ${other}`);
+      const proxy = await startPostgresProxy((message) => message.replace(/(database\0)auxmind_eval_\w+/, `$1${other}`));
+      try {
+        const { code, output } = await runEval(["--mode", "keyword"], { env: proxy.env });
+        expect(await query("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'", other)).toEqual([]);
+        expect(output).toContain("opens another database");
+        expect(code).toBe(2);
+        expect(await evalDatabases()).toEqual(databasesBefore);
+      } finally {
+        proxy.close();
+        await query(`DROP DATABASE ${other} WITH (FORCE)`);
+      }
     },
     POSTGRES_TIMEOUT
   );
