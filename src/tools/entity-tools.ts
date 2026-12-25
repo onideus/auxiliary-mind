@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
+import { UUID_MESSAGE, errorResponse, failureResponse, isUuid, jsonResponse, uuid } from "./respond.js";
 import { query } from "../db/client.js";
 import { config } from "../config.js";
 import { getProvider, getActiveProvider } from "../entities/registry.js";
@@ -15,16 +16,6 @@ import {
 import { extractHandoffText } from "../embeddings/indexer.js";
 import { getLatestHandoffFilename } from "../storage/json-store.js";
 import type { EntityExtractor } from "../entities/types.js";
-
-// ── Response helpers ─────────────────────────────────────────────────────────
-
-function jsonResponse(data: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
-}
-
-function errorResponse(message: string, code: string) {
-  return jsonResponse({ error: true, message, code });
-}
 
 // ── DB row types ─────────────────────────────────────────────────────────────
 
@@ -114,6 +105,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
     mcpServer,
     "extract_entities",
     EXTRACT_ENTITIES_DESC,
+    "add-external",
     {
       content_type: z.enum(["handoff", "note"]).describe("Kind of content to extract from."),
       content_id: z.string().optional().describe("Note UUID or handoff filename; for a handoff, defaults to the latest one."),
@@ -163,6 +155,12 @@ export function registerEntityTools(mcpServer: McpServer): void {
         if (!contentId) {
           return errorResponse("content_id is required for notes", "VALIDATION_ERROR");
         }
+        // Not in the schema: for a handoff, content_id is a filename.
+        if (!isUuid(contentId)) {
+          return errorResponse(`extract_entities: content_id: ${UUID_MESSAGE}`, "VALIDATION_ERROR", {
+            parameters: ["content_id"],
+          });
+        }
         try {
           const result = await query<{ title: string; content: string }>(
             "SELECT title, content FROM notes WHERE id = $1",
@@ -174,7 +172,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
           const row = result.rows[0];
           content = [row.title, row.content].filter(Boolean).join("\n");
         } catch (err) {
-          return errorResponse((err as Error).message, "DB_ERROR");
+          return failureResponse(err);
         }
       }
 
@@ -218,10 +216,11 @@ export function registerEntityTools(mcpServer: McpServer): void {
     mcpServer,
     "create_extraction_run",
     RUN_EXTRACTION_DESC,
+    "add-external",
     {
       provider: z.string().describe("'ollama', 'api' or 'mcp-sampling'."),
       scope: z.enum(["handoffs", "notes", "all"]).optional().describe("Content to process (default 'all')."),
-      limit: z.number().min(1).optional().describe("Max items per content type; default all."),
+      limit: z.number().int().min(1).optional().describe("Max items per content type; default all."),
     },
     async (args) => {
       const provider = resolveProvider(args.provider);
@@ -327,7 +326,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
             totalTriples += runTriples;
           }
         } catch (err) {
-          return errorResponse((err as Error).message, "DB_ERROR");
+          return failureResponse(err);
         }
       }
 
@@ -351,9 +350,10 @@ export function registerEntityTools(mcpServer: McpServer): void {
     mcpServer,
     "compare_extraction_runs",
     COMPARE_EXTRACTIONS_DESC,
+    "read",
     {
-      run_id_a: z.string().uuid().describe("First run id (from list_extraction_runs)."),
-      run_id_b: z.string().uuid().describe("Second run id."),
+      run_id_a: uuid().describe("First run id (from list_extraction_runs)."),
+      run_id_b: uuid().describe("Second run id."),
     },
     async (args) => {
       try {
@@ -477,7 +477,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
               : 0,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -487,17 +487,19 @@ export function registerEntityTools(mcpServer: McpServer): void {
     mcpServer,
     "list_extraction_runs",
     LIST_EXTRACTION_RUNS_DESC,
+    "read",
     {
-      limit: z.number().min(1).max(50).optional().describe("Max runs (default 10)."),
+      limit: z.number().int().min(1).max(50).optional().describe("Max runs (default 10)."),
     },
     async (args) => {
       try {
-        const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
+        const limit = args.limit ?? 10;
         const result = await query<ExtractionRunRow>(
           `SELECT * FROM extraction_runs ORDER BY started_at DESC LIMIT $1`,
           [limit]
         );
         return jsonResponse({
+          found: result.rows.length > 0,
           runs: result.rows.map((r) => ({
             id: r.id,
             provider: r.provider,
@@ -513,7 +515,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
           total: result.rows.length,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -523,14 +525,15 @@ export function registerEntityTools(mcpServer: McpServer): void {
     mcpServer,
     "list_entities",
     BROWSE_ENTITIES_DESC,
+    "read",
     {
       entity_type: z.string().optional().describe("Type filter, e.g. 'technology', 'concept', 'person'."),
       search: z.string().optional().describe("Case-insensitive substring of the entity name."),
-      limit: z.number().min(1).max(100).optional().describe("Max results (default 20)."),
+      limit: z.number().int().min(1).max(100).optional().describe("Max results (default 20)."),
     },
     async (args) => {
       try {
-        const limit = Math.min(Math.max(args.limit ?? 20, 1), 100);
+        const limit = args.limit ?? 20;
         const conditions: string[] = [];
         const params: unknown[] = [];
         let paramIdx = 1;
@@ -561,6 +564,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
         );
 
         return jsonResponse({
+          found: result.rows.length > 0,
           entities: result.rows.map((r) => ({
             id: r.id,
             name: r.name,
@@ -576,7 +580,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
             : "No entities found. Run extract_entities or create_extraction_run to populate the graph.",
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -586,13 +590,14 @@ export function registerEntityTools(mcpServer: McpServer): void {
     mcpServer,
     "get_entity_relations",
     ENTITY_RELATIONS_DESC,
+    "read",
     {
-      entity_id: z.string().uuid().describe("Entity id (from list_entities)."),
-      hops: z.number().min(1).max(3).optional().describe("Traversal depth (default 1); 2+ for transitive links."),
+      entity_id: uuid().describe("Entity id (from list_entities)."),
+      hops: z.number().int().min(1).max(3).optional().describe("Traversal depth (default 1); 2+ for transitive links."),
       relation_type: z.string().optional().describe("Only relations of this type, e.g. 'depends_on'."),
     },
     async (args) => {
-      const hops = Math.min(Math.max(args.hops ?? 1, 1), 3);
+      const hops = args.hops ?? 1;
 
       try {
         // Fetch the root entity
@@ -666,7 +671,7 @@ export function registerEntityTools(mcpServer: McpServer): void {
           relations: enrichedRelations,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );

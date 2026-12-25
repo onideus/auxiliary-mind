@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
+import { errorResponse, failureResponse, jsonResponse } from "./respond.js";
 import { join } from "node:path";
 import { config } from "../config.js";
 import { read, writeHandoff, writeHandoffInPlace, archiveHandoff, ARCHIVE_DIRNAME, getLatestHandoffFilename, getHandoffCount } from "../storage/json-store.js";
@@ -14,7 +15,7 @@ import { extractAndStore } from "../entities/pipeline.js";
 import { appendChangeBestEffort } from "../db/changes.js";
 import { computeDynamicTaskSummary, formatCalendarDate } from "./task-summary.js";
 import { computeDynamicArtifactSummary } from "./artifact-summary.js";
-import { validatePayloadSize, PayloadTooLargeError, LIMITS } from "./validation.js";
+import { validatePayloadSize, LIMITS } from "./validation.js";
 
 export const SCHEMA_VERSION = "1.3";
 
@@ -450,6 +451,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
     mcpServer,
     "create_handoff",
     STORE_HANDOFF_DESCRIPTION,
+    "add",
     {
       operational_state: z
         .object({
@@ -494,42 +496,16 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       console.log(`[create_handoff] args size: ${argsBytes} bytes`);
 
       if (!hasAnyContent(args as Record<string, unknown>, STORE_CONTENT_FIELDS)) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                code: "EMPTY_HANDOFF",
-                message:
-                  "create_handoff requires at least one content field (operational_state, active_context, tone_notes, or timezone).",
-              }),
-            },
-          ],
-        };
+        return errorResponse(
+          "create_handoff requires at least one content field (operational_state, active_context, tone_notes, or timezone).",
+          "EMPTY_HANDOFF"
+        );
       }
 
       try {
         validatePayloadSize(args, LIMITS.STORE_HANDOFF_BYTES, "create_handoff payload");
       } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify({
-                  error: true,
-                  code: "PAYLOAD_TOO_LARGE",
-                  message: err.message,
-                  field: err.field,
-                  actual: err.actual,
-                  max: err.max,
-                }),
-              },
-            ],
-          };
-        }
-        throw err;
+        return failureResponse(err);
       }
 
       // Deprecation: log + strip legacy task arrays before storage. The
@@ -599,24 +575,17 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       // Index in the background — MUST NOT block or fail the handoff
       if (isQueued) void processQueued("handoff", filename);
 
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({
-              success: true,
-              stored_at: storedAt,
-              filename,
-              task_summary: taskSummary,
-              task_summary_available: taskSummary !== null,
-              schema_version: SCHEMA_VERSION,
-              session_closed: sessionClosed,
-              session_closed_at: sessionClosed ? storedAt : null,
-              next_step: computeNextStep(handoff, taskSummary),
-            }),
-          },
-        ],
-      };
+      return jsonResponse({
+        success: true,
+        stored_at: storedAt,
+        filename,
+        task_summary: taskSummary,
+        task_summary_available: taskSummary !== null,
+        schema_version: SCHEMA_VERSION,
+        session_closed: sessionClosed,
+        session_closed_at: sessionClosed ? storedAt : null,
+        next_step: computeNextStep(handoff, taskSummary),
+      });
     }
   );
 
@@ -625,6 +594,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
     mcpServer,
     "get_latest_handoff",
     GET_LATEST_HANDOFF_DESCRIPTION,
+    "read",
     {
       scope: z
         .enum(["full", "work", "personal"])
@@ -637,35 +607,11 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       // Read latest handoff from directory listing (avoids pointer file race condition)
       const latestFilename = await getLatestHandoffFilename();
       if (!latestFilename) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                message: "No handoff stored yet",
-                code: "NOT_FOUND",
-                evidence_pulled: false,
-              }),
-            },
-          ],
-        };
+        return errorResponse("No handoff stored yet", "NOT_FOUND", { evidence_pulled: false });
       }
       const handoff = await read<Handoff>(join(HANDOFFS_DIR(), latestFilename));
       if (!handoff) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                message: "No handoff stored yet",
-                code: "NOT_FOUND",
-                evidence_pulled: false,
-              }),
-            },
-          ],
-        };
+        return errorResponse("No handoff stored yet", "NOT_FOUND", { evidence_pulled: false });
       }
 
       const scope = args.scope ?? "full";
@@ -701,34 +647,27 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       const sessionClosedAt = handoff.session_closed_at ?? null;
       const sessionContinuity = computeSessionContinuity(handoff);
 
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({
-              ...filtered,
-              filename: latestFilename,
-              retrieved_at: localIsoTimestamp(handoff.timezone),
-              elapsed_seconds: computeElapsedSeconds(handoff.stored_at),
-              same_calendar_day: computeSameCalendarDay(handoff.stored_at, handoff.timezone),
-              task_summary: taskSummary,
-              task_summary_available: taskSummary !== null,
-              artifact_summary: artifactSummary,
-              applied_scope: scope,
-              ...(scope !== "full" ? { filtered_fields: filteredFields } : {}),
-              stored_at_local: formatStoredAtLocal(handoff.stored_at ?? "", handoff.timezone),
-              schema_version: SCHEMA_VERSION,
-              handoff_count: handoffCount,
-              embedding_status: embeddingStatus,
-              evidence_pulled: true,
-              session_closed: sessionClosed,
-              session_closed_at: sessionClosedAt,
-              session_continuity: sessionContinuity,
-              next_step: computeNextStep(handoff, taskSummary),
-            }),
-          },
-        ],
-      };
+      return jsonResponse({
+        ...filtered,
+        filename: latestFilename,
+        retrieved_at: localIsoTimestamp(handoff.timezone),
+        elapsed_seconds: computeElapsedSeconds(handoff.stored_at),
+        same_calendar_day: computeSameCalendarDay(handoff.stored_at, handoff.timezone),
+        task_summary: taskSummary,
+        task_summary_available: taskSummary !== null,
+        artifact_summary: artifactSummary,
+        applied_scope: scope,
+        ...(scope !== "full" ? { filtered_fields: filteredFields } : {}),
+        stored_at_local: formatStoredAtLocal(handoff.stored_at ?? "", handoff.timezone),
+        schema_version: SCHEMA_VERSION,
+        handoff_count: handoffCount,
+        embedding_status: embeddingStatus,
+        evidence_pulled: true,
+        session_closed: sessionClosed,
+        session_closed_at: sessionClosedAt,
+        session_continuity: sessionContinuity,
+        next_step: computeNextStep(handoff, taskSummary),
+      });
     }
   );
 
@@ -737,6 +676,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
     mcpServer,
     "update_handoff",
     PATCH_HANDOFF_DESCRIPTION,
+    "add",
     {
       operational_state: z
         .record(z.string(), z.string().optional())
@@ -788,59 +728,25 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         !finalOnly &&
         !hasAnyContent(args as Record<string, unknown>, STORE_CONTENT_FIELDS)
       ) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                code: "EMPTY_PATCH",
-                message:
-                  "update_handoff requires at least one content field (operational_state, active_context, tone_notes, or timezone) or final=true. Null values are treated as no-op.",
-              }),
-            },
-          ],
-        };
+        return errorResponse(
+          "update_handoff requires at least one content field (operational_state, active_context, tone_notes, or timezone) or final=true. Null values are treated as no-op.",
+          "EMPTY_PATCH"
+        );
       }
 
       try {
         validatePayloadSize(args, LIMITS.PATCH_HANDOFF_BYTES, "update_handoff payload");
       } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify({
-                  error: true,
-                  code: "PAYLOAD_TOO_LARGE",
-                  message: err.message,
-                  field: err.field,
-                  actual: err.actual,
-                  max: err.max,
-                }),
-              },
-            ],
-          };
-        }
-        throw err;
+        return failureResponse(err);
       }
 
       // Read latest handoff from directory listing (avoids pointer file race condition)
       const sourceFilename = await getLatestHandoffFilename();
       if (!sourceFilename) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                message: "No handoff exists to patch. Use create_handoff to create one first.",
-                code: "NOT_FOUND",
-              }),
-            },
-          ],
-        };
+        return errorResponse(
+          "No handoff exists to patch. Use create_handoff to create one first.",
+          "NOT_FOUND"
+        );
       }
 
       // Item 5 (expected_source precondition): when the caller supplies the
@@ -850,37 +756,19 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       // compatible — legacy callers omit expected_source and get today's
       // "patch whatever is latest" behaviour.
       if (args.expected_source !== undefined && args.expected_source !== sourceFilename) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                code: "HANDOFF_CONFLICT",
-                message:
-                  `expected_source ${args.expected_source} is no longer the latest handoff (current: ${sourceFilename}). Re-read via get_latest_handoff and re-issue the patch.`,
-                expected_source: args.expected_source,
-                current_source: sourceFilename,
-              }),
-            },
-          ],
-        };
+        return errorResponse(
+          `expected_source ${args.expected_source} is no longer the latest handoff (current: ${sourceFilename}). Re-read via get_latest_handoff and re-issue the patch.`,
+          "HANDOFF_CONFLICT",
+          { expected_source: args.expected_source, current_source: sourceFilename }
+        );
       }
 
       const handoff = await read<Handoff>(join(HANDOFFS_DIR(), sourceFilename));
       if (!handoff) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({
-                error: true,
-                message: "No handoff exists to patch. Use create_handoff to create one first.",
-                code: "NOT_FOUND",
-              }),
-            },
-          ],
-        };
+        return errorResponse(
+          "No handoff exists to patch. Use create_handoff to create one first.",
+          "NOT_FOUND"
+        );
       }
 
       // Deprecation: task array ops become no-ops since schema 1.3. Log a
@@ -965,25 +853,18 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       // Index in the background
       if (isQueued) void processQueued("handoff", newFilename);
 
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({
-              success: true,
-              filename: newFilename,
-              patched_fields: patchedFields,
-              stored_at: merged.stored_at,
-              source_handoff: sourceFilename,
-              task_summary: taskSummary,
-              task_summary_available: taskSummary !== null,
-              schema_version: SCHEMA_VERSION,
-              session_closed: sessionClosed,
-              session_closed_at: sessionClosed ? newStoredAt : null,
-            }),
-          },
-        ],
-      };
+      return jsonResponse({
+        success: true,
+        filename: newFilename,
+        patched_fields: patchedFields,
+        stored_at: merged.stored_at,
+        source_handoff: sourceFilename,
+        task_summary: taskSummary,
+        task_summary_available: taskSummary !== null,
+        schema_version: SCHEMA_VERSION,
+        session_closed: sessionClosed,
+        session_closed_at: sessionClosed ? newStoredAt : null,
+      });
     }
   );
 }

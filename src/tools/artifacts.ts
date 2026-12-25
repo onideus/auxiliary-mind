@@ -1,6 +1,7 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
+import { errorResponse, failureResponse, jsonResponse, uuid } from "./respond.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
 import {
@@ -48,16 +49,6 @@ function formatArtifactListItem(row: ArtifactRow) {
   };
 }
 
-function jsonResponse(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data) }],
-  };
-}
-
-function errorResponse(message: string, code: string) {
-  return jsonResponse({ error: true, message, code });
-}
-
 /**
  * Turn a refused store write into the tool's error reply. `expectedStatus` is
  * the status the write was checked against.
@@ -73,12 +64,11 @@ function writeConflictResponse(
     case "not_found":
       return errorResponse(`Artifact not found: ${id}`, code);
     case "status_conflict":
-      return jsonResponse({
-        error: true,
+      return errorResponse(
+        `Expected status ${expectedStatus}; current status is ${conflict.current.status}.`,
         code,
-        message: `Expected status ${expectedStatus}; current status is ${conflict.current.status}.`,
-        current: formatArtifact(conflict.current),
-      });
+        { current: formatArtifact(conflict.current) }
+      );
     case "invalid_status_transition":
       return errorResponse(
         `Invalid status transition: ${conflict.current.status} → ${patch.status}`,
@@ -100,12 +90,6 @@ function writeConflictResponse(
       return errorResponse(conflict.message, code);
   }
 }
-
-// Basic RFC-4122 UUID shape check. Postgres will reject anything else when
-// casting to uuid[], but catching it here gives us a clean VALIDATION_ERROR
-// instead of a raw DB_ERROR with a driver-level message.
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Verify all UUIDs in a dependencies array exist as artifact rows. Returns
@@ -210,6 +194,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
     mcpServer,
     "create_artifact",
     STORE_ARTIFACT_DESC,
+    "add",
     {
       title: z.string().describe("Short descriptive title."),
       artifact_type: z.string().describe("Kind of artifact, free-form, e.g. 'cc-prompt', 'research', 'template'. Stored lowercase."),
@@ -220,9 +205,9 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       pointer: pointerSchema.optional().describe("External location: {type:'git', repo, branch, path} | {type:'local', path} | {type:'url', href}. Required unless content is given."),
       status: statusEnum.optional().describe("Initial status (default 'draft')."),
       tags: z.array(z.string()).optional().describe("Free-form tags."),
-      dependencies: z.array(z.string()).optional().describe("UUIDs of artifacts that must complete before this one; each must exist."),
+      dependencies: z.array(uuid()).optional().describe("UUIDs of artifacts that must complete before this one; each must exist."),
       execution_order: z.number().int().optional().describe("Position within a batch of this artifact_type (1, 2, 3…); unique per type."),
-      related_task_ids: z.array(z.string()).optional().describe("UUIDs of related tasks."),
+      related_task_ids: z.array(uuid()).optional().describe("UUIDs of related tasks."),
       metadata: z.record(z.string(), z.unknown()).optional().describe("Free-form keys. cc-prompts need target_repo; optional target_org, base_branch, working_branch, model, batch_label. Never send content_hash."),
     },
     async (args) => {
@@ -242,13 +227,6 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       }
 
       if (args.dependencies && args.dependencies.length > 0) {
-        const malformed = args.dependencies.filter((d) => !UUID_RE.test(d));
-        if (malformed.length > 0) {
-          return errorResponse(
-            `Malformed UUID in dependencies: ${malformed.join(", ")}`,
-            "VALIDATION_ERROR"
-          );
-        }
         try {
           const check = await validateDependenciesExist(args.dependencies);
           if (!check.valid) {
@@ -258,10 +236,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
             );
           }
         } catch (err) {
-          return errorResponse(
-            `Failed to validate dependencies: ${(err as Error).message}`,
-            "DB_ERROR"
-          );
+          return failureResponse(err, "Failed to validate dependencies: ");
         }
       }
 
@@ -298,7 +273,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
             "EXECUTION_ORDER_CONFLICT"
           );
         }
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -308,8 +283,9 @@ export function registerArtifactTools(mcpServer: McpServer): void {
     mcpServer,
     "get_artifact",
     GET_ARTIFACT_DESC,
+    "read",
     {
-      id: z.string().describe("Artifact id (UUID)."),
+      id: uuid().describe("Artifact id (UUID)."),
     },
     async (args) => {
       try {
@@ -322,7 +298,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         }
         return jsonResponse(formatArtifact(result.rows[0]));
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -332,13 +308,14 @@ export function registerArtifactTools(mcpServer: McpServer): void {
     mcpServer,
     "list_artifacts",
     LIST_ARTIFACTS_DESC,
+    "read",
     {
       artifact_type: z.string().optional().describe("Type filter (case-insensitive)."),
       status: statusEnum.optional().describe("Status filter."),
       scope: scopeEnum.nullable().optional().describe("Scope filter; omit or null = all."),
       tags: z.array(z.string()).optional().describe("Match artifacts with ANY of these tags."),
-      limit: z.number().min(1).max(100).optional().describe("Max results (default 20)."),
-      offset: z.number().min(0).optional().describe("Rows to skip (default 0)."),
+      limit: z.number().int().min(1).max(100).optional().describe("Max results (default 20)."),
+      offset: z.number().int().min(0).optional().describe("Rows to skip (default 0)."),
       order_by: listOrderByEnum.optional().describe("Sort field; default 'execution_order' with an artifact_type filter, else 'created_at'."),
       order_dir: orderDirEnum.optional().describe("Default 'asc' for execution_order, 'desc' otherwise."),
     },
@@ -367,8 +344,8 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         }
 
         const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-        const limit = Math.min(Math.max(args.limit ?? 20, 1), 100);
-        const offset = Math.max(args.offset ?? 0, 0);
+        const limit = args.limit ?? 20;
+        const offset = args.offset ?? 0;
 
         const typeFiltered = Boolean(args.artifact_type);
         const orderBy = args.order_by ?? (typeFiltered ? "execution_order" : "created_at");
@@ -388,6 +365,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         );
 
         return jsonResponse({
+          found: dataResult.rows.length > 0,
           artifacts: dataResult.rows.map(formatArtifactListItem),
           total_count: totalCount,
           limit,
@@ -395,7 +373,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           ...(args.status === "ready" ? { next_step: "These artifacts are queued for pipeline execution. Do not manually update their status -- the pipeline manages ready -> executing -> completed automatically." } : {}),
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -405,12 +383,13 @@ export function registerArtifactTools(mcpServer: McpServer): void {
     mcpServer,
     "search_artifacts",
     SEARCH_ARTIFACTS_DESC,
+    "read",
     {
       query: z.string().describe("Search words; every word must match (stemmed)."),
       artifact_type: z.string().optional().describe("Type filter (case-insensitive)."),
       status: statusEnum.optional().describe("Status filter."),
       scope: scopeEnum.nullable().optional().describe("Scope filter; omit or null = all."),
-      limit: z.number().min(1).max(50).optional().describe("Max results (default 10)."),
+      limit: z.number().int().min(1).max(50).optional().describe("Max results (default 10)."),
     },
     async (args) => {
       if (!args.query?.trim()) {
@@ -438,7 +417,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           params.push(args.scope);
         }
 
-        const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
+        const limit = args.limit ?? 10;
         const where = conditions.join(" AND ");
 
         const countResult = await query<{ count: string }>(
@@ -459,6 +438,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         );
 
         return jsonResponse({
+          found: dataResult.rows.length > 0,
           artifacts: dataResult.rows.map((row) => ({
             ...formatArtifact(row),
             rank: row.rank,
@@ -469,7 +449,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
             : "No matching artifacts found.",
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -479,8 +459,9 @@ export function registerArtifactTools(mcpServer: McpServer): void {
     mcpServer,
     "update_artifact",
     UPDATE_ARTIFACT_DESC,
+    "change",
     {
-      id: z.string().describe("Artifact id (UUID)."),
+      id: uuid().describe("Artifact id (UUID)."),
       title: z.string().optional().describe("New title."),
       artifact_type: z.string().optional().describe("New type (stored lowercase)."),
       content: z.string().nullable().optional().describe("New inline content, replacing the old; null clears. Rejected while ready, executing or completed."),
@@ -488,9 +469,9 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       status: statusEnum.optional().describe("New status; must be an allowed transition."),
       scope: scopeEnum.optional().describe("New scope."),
       tags: z.array(z.string()).optional().describe("New tags; replaces the whole list."),
-      dependencies: z.array(z.string()).optional().describe("Artifact UUIDs; replaces the whole list ([] clears). Each must exist."),
+      dependencies: z.array(uuid()).optional().describe("Artifact UUIDs; replaces the whole list ([] clears). Each must exist."),
       execution_order: z.number().int().nullable().optional().describe("New position within the artifact_type, unique per type; null clears."),
-      related_task_ids: z.array(z.string()).optional().describe("Related task UUIDs; replaces the whole list."),
+      related_task_ids: z.array(uuid()).optional().describe("Related task UUIDs; replaces the whole list."),
       metadata: z.record(z.string(), z.unknown()).optional().describe("Keys to merge into metadata (each replaces its value). cc-prompts need target_repo. content_hash is stripped."),
       expected_status: statusEnum.optional().describe(
         "Status you expect the artifact to have; checked whenever given (STATUS_CONFLICT, nothing written)."
@@ -508,7 +489,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
         }
         current = existing.rows[0];
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
 
       const { id, expected_status, ...patch } = args;
@@ -517,13 +498,6 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       }
 
       if (args.dependencies !== undefined && args.dependencies.length > 0) {
-        const malformed = args.dependencies.filter((d) => !UUID_RE.test(d));
-        if (malformed.length > 0) {
-          return errorResponse(
-            `Malformed UUID in dependencies: ${malformed.join(", ")}`,
-            "VALIDATION_ERROR"
-          );
-        }
         try {
           const check = await validateDependenciesExist(args.dependencies);
           if (!check.valid) {
@@ -533,10 +507,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
             );
           }
         } catch (err) {
-          return errorResponse(
-            `Failed to validate dependencies: ${(err as Error).message}`,
-            "DB_ERROR"
-          );
+          return failureResponse(err, "Failed to validate dependencies: ");
         }
       }
 
@@ -581,7 +552,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
             "EXECUTION_ORDER_CONFLICT"
           );
         }
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -591,11 +562,12 @@ export function registerArtifactTools(mcpServer: McpServer): void {
     mcpServer,
     "edit_artifact",
     PATCH_ARTIFACT_DESC,
+    "change",
     {
-      id: z.string().describe("Artifact id (UUID)."),
+      id: uuid().describe("Artifact id (UUID)."),
       edits: z
         .array(
-          z.object({
+          z.strictObject({
             old_str: z
               .string()
               .min(1)
@@ -617,12 +589,8 @@ export function registerArtifactTools(mcpServer: McpServer): void {
       ),
     },
     async (args) => {
-      if (!UUID_RE.test(args.id)) {
-        return errorResponse(`Artifact not found: ${args.id}`, "NOT_FOUND");
-      }
-
       type PatchOutcome =
-        | { kind: "error"; body: Record<string, unknown> }
+        | { kind: "error"; reply: CallToolResult }
         | {
             kind: "ok";
             row: ArtifactRow;
@@ -641,7 +609,7 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           if (locked.rows.length === 0) {
             return {
               kind: "error",
-              body: { error: true, message: `Artifact not found: ${args.id}`, code: "NOT_FOUND" },
+              reply: errorResponse(`Artifact not found: ${args.id}`, "NOT_FOUND"),
             };
           }
           const current = locked.rows[0];
@@ -649,22 +617,20 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           if (LOCKED_STATUSES.has(current.status)) {
             return {
               kind: "error",
-              body: {
-                error: true,
-                message: `Cannot modify content of a locked artifact (status: ${current.status})`,
-                code: "CANNOT_MODIFY_LOCKED_ARTIFACT",
-              },
+              reply: errorResponse(
+                `Cannot modify content of a locked artifact (status: ${current.status})`,
+                "CANNOT_MODIFY_LOCKED_ARTIFACT"
+              ),
             };
           }
 
           if (typeof current.content !== "string" || current.content.length === 0) {
             return {
               kind: "error",
-              body: {
-                error: true,
-                message: "Artifact has no inline content to patch (it is pointer-only). Use update_artifact to set content.",
-                code: "VALIDATION_ERROR",
-              },
+              reply: errorResponse(
+                "Artifact has no inline content to patch (it is pointer-only). Use update_artifact to set content.",
+                "VALIDATION_ERROR"
+              ),
             };
           }
 
@@ -680,12 +646,11 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           ) {
             return {
               kind: "error",
-              body: {
-                error: true,
-                message: "Artifact content changed since expected_content_hash was read. Call get_artifact and retry against the current content.",
-                code: "VERSION_CONFLICT",
-                current_content_hash: currentHash,
-              },
+              reply: errorResponse(
+                "Artifact content changed since expected_content_hash was read. Call get_artifact and retry against the current content.",
+                "VERSION_CONFLICT",
+                { current_content_hash: currentHash }
+              ),
             };
           }
 
@@ -697,13 +662,10 @@ export function registerArtifactTools(mcpServer: McpServer): void {
                 : `edits[${result.edit_index}].old_str matches ${result.match_count} times. Widen old_str with surrounding text to make it unique, or pass replace_all: true.`;
             return {
               kind: "error",
-              body: {
-                error: true,
-                message,
-                code: result.code,
+              reply: errorResponse(message, result.code, {
                 edit_index: result.edit_index,
                 match_count: result.match_count,
-              },
+              }),
             };
           }
 
@@ -721,11 +683,10 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           if (result.content.trim().length === 0) {
             return {
               kind: "error",
-              body: {
-                error: true,
-                message: "Edits would leave the artifact content empty; an artifact must keep content or a pointer. Use update_artifact to replace content with a pointer.",
-                code: "VALIDATION_ERROR",
-              },
+              reply: errorResponse(
+                "Edits would leave the artifact content empty; an artifact must keep content or a pointer. Use update_artifact to replace content with a pointer.",
+                "VALIDATION_ERROR"
+              ),
             };
           }
 
@@ -750,10 +711,10 @@ export function registerArtifactTools(mcpServer: McpServer): void {
           };
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
 
-      if (outcome.kind === "error") return jsonResponse(outcome.body);
+      if (outcome.kind === "error") return outcome.reply;
 
       const { row, changed, previousHash, replacements } = outcome;
       if (changed) {

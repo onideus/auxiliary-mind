@@ -44,11 +44,17 @@ import { query } from "../../db/client.js";
 import { getProvider, getActiveProvider } from "../../entities/registry.js";
 import { createExtractionRun, storeTriples } from "../../entities/store.js";
 import { registerEntityTools } from "../../tools/entity-tools.js";
+import { withClientFor } from "../helpers/in-memory-tools.js";
 
 const queryMock = query as ReturnType<typeof vi.fn>;
 const getProviderMock = getProvider as ReturnType<typeof vi.fn>;
 const getActiveProviderMock = getActiveProvider as ReturnType<typeof vi.fn>;
 const createRunMock = createExtractionRun as ReturnType<typeof vi.fn>;
+
+// Ids have to be well-formed: the tools check them before anything else.
+const RUN_A = "aaaaaaaa-0000-0000-0000-000000000001";
+const RUN_B = "bbbbbbbb-0000-0000-0000-000000000002";
+const ENT_ROOT = "eeeeeeee-0000-0000-0000-000000000003";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -154,6 +160,20 @@ describe("extract_entities tool", () => {
     expect(result.code).toBe("VALIDATION_ERROR");
   });
 
+  it("refuses a note content_id that is not a UUID before any query, and takes a handoff filename", async () => {
+    getActiveProviderMock.mockReturnValue(makeMockProvider());
+    const server = makeServer();
+    const args = { content_id: "handoff-001.json" };
+
+    const note = parseResult(await callTool(server, "extract_entities", { ...args, content_type: "note" }));
+    expect(note.code).toBe("VALIDATION_ERROR");
+    expect(note.parameters).toEqual(["content_id"]);
+    expect(queryMock).not.toHaveBeenCalled();
+
+    const handoff = parseResult(await callTool(server, "extract_entities", { ...args, content_type: "handoff" }));
+    expect(handoff.error).toBeUndefined();
+  });
+
   it("returns NOT_FOUND when note query returns no rows", async () => {
     const provider = makeMockProvider();
     getActiveProviderMock.mockReturnValue(provider);
@@ -230,7 +250,7 @@ describe("create_extraction_run tool", () => {
 
 describe("compare_extraction_runs tool", () => {
   const runA = {
-    id: "aaa-run",
+    id: RUN_A,
     provider: "ollama",
     provider_version: "1.0.0",
     status: "completed",
@@ -243,7 +263,7 @@ describe("compare_extraction_runs tool", () => {
   };
   const runB = {
     ...runA,
-    id: "bbb-run",
+    id: RUN_B,
     provider: "api",
     triple_count: 4,
   };
@@ -257,8 +277,8 @@ describe("compare_extraction_runs tool", () => {
     const server = makeServer();
 
     const result = parseResult(await callTool(server, "compare_extraction_runs", {
-      run_id_a: "aaa-run",
-      run_id_b: "bbb-run",
+      run_id_a: RUN_A,
+      run_id_b: RUN_B,
     }));
     expect(result.error).toBe(true);
     expect(result.code).toBe("NOT_FOUND");
@@ -269,23 +289,23 @@ describe("compare_extraction_runs tool", () => {
       .mockResolvedValueOnce({ rows: [runA, runB] })       // runs fetch
       .mockResolvedValueOnce({ rows: [{ count: "2" }] })   // overlap
       .mockResolvedValueOnce({ rows: [                     // avg confidence
-        { run_id: "aaa-run", avg_confidence: "0.88" },
-        { run_id: "bbb-run", avg_confidence: "0.82" },
+        { run_id: RUN_A, avg_confidence: "0.88" },
+        { run_id: RUN_B, avg_confidence: "0.82" },
       ] })
       .mockResolvedValueOnce({ rows: [] })                  // type distribution
       .mockResolvedValueOnce({ rows: [] });                 // top triples
 
     const server = makeServer();
     const result = parseResult(await callTool(server, "compare_extraction_runs", {
-      run_id_a: "aaa-run",
-      run_id_b: "bbb-run",
+      run_id_a: RUN_A,
+      run_id_b: RUN_B,
     }));
 
     expect(result.error).toBeUndefined();
-    expect(result.run_a.id).toBe("aaa-run");
+    expect(result.run_a.id).toBe(RUN_A);
     expect(result.run_a.provider).toBe("ollama");
     expect(result.run_a.triple_count).toBe(5);
-    expect(result.run_b.id).toBe("bbb-run");
+    expect(result.run_b.id).toBe(RUN_B);
     expect(result.overlap_count).toBe(2);
     expect(result.unique_to_a).toBe(3);
     expect(result.unique_to_b).toBe(2);
@@ -322,6 +342,7 @@ describe("list_extraction_runs tool", () => {
     const server = makeServer();
     const result = parseResult(await callTool(server, "list_extraction_runs", {}));
 
+    expect(result.found).toBe(true);
     expect(result.runs).toHaveLength(1);
     expect(result.runs[0].id).toBe("run-1");
     expect(result.runs[0].provider).toBe("ollama");
@@ -333,6 +354,7 @@ describe("list_extraction_runs tool", () => {
     queryMock.mockResolvedValueOnce({ rows: [] });
     const server = makeServer();
     const result = parseResult(await callTool(server, "list_extraction_runs", {}));
+    expect(result.found).toBe(false);
     expect(result.runs).toEqual([]);
     expect(result.total).toBe(0);
   });
@@ -364,6 +386,7 @@ describe("list_entities tool", () => {
     const server = makeServer();
     const result = parseResult(await callTool(server, "list_entities", {}));
 
+    expect(result.found).toBe(true);
     expect(result.entities).toHaveLength(1);
     expect(result.entities[0].id).toBe("ent-1");
     expect(result.entities[0].name).toBe("PostgreSQL");
@@ -378,6 +401,7 @@ describe("list_entities tool", () => {
     const server = makeServer();
     const result = parseResult(await callTool(server, "list_entities", {}));
 
+    expect(result.found).toBe(false);
     expect(result.entities).toEqual([]);
     expect(result.next_step).toContain("extract_entities");
   });
@@ -387,7 +411,7 @@ describe("list_entities tool", () => {
 
 describe("get_entity_relations tool", () => {
   const rootEntity = {
-    id: "ent-root",
+    id: ENT_ROOT,
     name: "PostgreSQL",
     entity_type: "technology",
     canonical_name: "postgresql",
@@ -404,7 +428,7 @@ describe("get_entity_relations tool", () => {
     queryMock.mockResolvedValueOnce({ rows: [] }); // root entity fetch
     const server = makeServer();
 
-    const result = parseResult(await callTool(server, "get_entity_relations", { entity_id: "ent-root" }));
+    const result = parseResult(await callTool(server, "get_entity_relations", { entity_id: ENT_ROOT }));
     expect(result.error).toBe(true);
     expect(result.code).toBe("NOT_FOUND");
   });
@@ -414,9 +438,9 @@ describe("get_entity_relations tool", () => {
     // getRelationsForEntity mock returns [] by default
 
     const server = makeServer();
-    const result = parseResult(await callTool(server, "get_entity_relations", { entity_id: "ent-root" }));
+    const result = parseResult(await callTool(server, "get_entity_relations", { entity_id: ENT_ROOT }));
 
-    expect(result.entity.id).toBe("ent-root");
+    expect(result.entity.id).toBe(ENT_ROOT);
     expect(result.entity.name).toBe("PostgreSQL");
     expect(result.relations).toEqual([]);
     expect(result.relation_count).toBe(0);
@@ -427,7 +451,7 @@ describe("get_entity_relations tool", () => {
     (getRelationsForEntity as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
       {
         id: "rel-1",
-        source_entity_id: "ent-root",
+        source_entity_id: ENT_ROOT,
         target_entity_id: "ent-other",
         relation_type: "used_by",
         confidence: 0.9,
@@ -447,7 +471,7 @@ describe("get_entity_relations tool", () => {
       });
 
     const server = makeServer();
-    const result = parseResult(await callTool(server, "get_entity_relations", { entity_id: "ent-root" }));
+    const result = parseResult(await callTool(server, "get_entity_relations", { entity_id: ENT_ROOT }));
 
     expect(result.relations).toHaveLength(1);
     expect(result.relations[0].source.name).toBe("PostgreSQL");
@@ -478,19 +502,13 @@ describe("deprecated entity-graph aliases", () => {
     logSpy.mockRestore();
   });
 
-  function registered(server: McpServer) {
-    return server["_registeredTools"] as Record<
-      string,
-      { description?: string; inputSchema?: unknown }
-    >;
-  }
-
-  it("registers each alias with a deprecation description and the new tool's schema", () => {
-    const tools = registered(makeServer());
+  it("registers each alias with a deprecation description and the new tool's schema", async () => {
+    const { tools } = await withClientFor(makeServer(), (client) => client.listTools());
+    const byName = new Map(tools.map((t) => [t.name, t]));
     for (const [oldName, newName] of ALIASES) {
-      expect(tools[oldName], oldName).toBeDefined();
-      expect(tools[oldName].description).toMatch(new RegExp(`^Deprecated alias of ${newName}\\b`));
-      expect(tools[oldName].inputSchema).toEqual(tools[newName].inputSchema);
+      expect(byName.get(oldName), oldName).toBeDefined();
+      expect(byName.get(oldName)!.description).toMatch(new RegExp(`^Deprecated alias of ${newName}\\b`));
+      expect(byName.get(oldName)!.inputSchema).toEqual(byName.get(newName)!.inputSchema);
     }
   });
 
@@ -507,7 +525,7 @@ describe("deprecated entity-graph aliases", () => {
   it("compare_extractions returns the same NOT_FOUND error as compare_extraction_runs", async () => {
     queryMock.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] });
     const server = makeServer();
-    const args = { run_id_a: "aaa-run", run_id_b: "bbb-run" };
+    const args = { run_id_a: RUN_A, run_id_b: RUN_B };
     const viaNew = parseResult(await callTool(server, "compare_extraction_runs", args));
     const viaOld = parseResult(await callTool(server, "compare_extractions", args));
     expect(viaNew.code).toBe("NOT_FOUND");
@@ -526,8 +544,8 @@ describe("deprecated entity-graph aliases", () => {
   it("entity_relations returns the same NOT_FOUND error as get_entity_relations", async () => {
     queryMock.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] });
     const server = makeServer();
-    const viaNew = parseResult(await callTool(server, "get_entity_relations", { entity_id: "ent-root" }));
-    const viaOld = parseResult(await callTool(server, "entity_relations", { entity_id: "ent-root" }));
+    const viaNew = parseResult(await callTool(server, "get_entity_relations", { entity_id: ENT_ROOT }));
+    const viaOld = parseResult(await callTool(server, "entity_relations", { entity_id: ENT_ROOT }));
     expect(viaNew.code).toBe("NOT_FOUND");
     expect(viaOld).toEqual(viaNew);
   });

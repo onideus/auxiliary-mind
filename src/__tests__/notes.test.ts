@@ -64,7 +64,10 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
   const res = await mcpPost(jsonrpc("tools/call", { name, arguments: args }));
   expect(res.status).toBe(200);
   const data = (await parseSseResponse(res)) as any;
-  return JSON.parse(data.result.content[0].text);
+  const body = JSON.parse(data.result.content[0].text);
+  // Every error reply sets the MCP error flag, and no other reply does.
+  expect(data.result.isError, `${name}: isError`).toBe(body.error === true ? true : undefined);
+  return body;
 }
 
 /** Count `note:update` rows in the sync change log for one note. */
@@ -249,7 +252,24 @@ describe.skipIf(!pgAvailable)("Note Tools", () => {
     });
   });
 
+  describe("input the database cannot take", () => {
+    it("a NUL character in a text is VALIDATION_ERROR, and no note is saved", async () => {
+      const result = await callTool("create_note", {
+        title: "NUL marker nulmark",
+        content: "before\u0000after",
+        scope: "work",
+      });
+      expect(result.code).toBe("VALIDATION_ERROR");
+      expect((await callTool("search_notes", { query: "nulmark" })).found).toBe(false);
+    });
+  });
+
   describe("get_note", () => {
+    it("takes an id in upper case", async () => {
+      const created = await callTool("create_note", { title: "Upper case id", content: "x", scope: "work" });
+      expect((await callTool("get_note", { id: created.id.toUpperCase() })).id).toBe(created.id);
+    });
+
     it("retrieves a note with full content by ID", async () => {
       const created = await callTool("create_note", {
         title: "Note to retrieve",
@@ -403,6 +423,22 @@ describe.skipIf(!pgAvailable)("Note Tools", () => {
         scope: "work",
       });
       expect(work.notes.length).toBe(1);
+    });
+
+    it("found: true for a hit, false for a miss and past the last page, absent from an error", async () => {
+      const hit = await callTool("search_notes", { query: "xyzqrs" });
+      expect(hit.found).toBe(true);
+      const miss = await callTool("search_notes", { query: "nosuchwordanywhere" });
+      expect(miss).toMatchObject({ found: false, notes: [], total_count: 0 });
+
+      expect((await callTool("list_notes", {})).found).toBe(true);
+      const pastTheEnd = await callTool("list_notes", { offset: 100_000 });
+      expect(pastTheEnd).toMatchObject({ found: false, notes: [] });
+      expect(pastTheEnd.total_count).toBeGreaterThan(0);
+
+      const refused = await callTool("search_notes", { query: "" });
+      expect(refused.error).toBe(true);
+      expect(refused).not.toHaveProperty("found");
     });
 
     it("returns validation error for empty query", async () => {

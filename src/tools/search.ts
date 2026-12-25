@@ -2,6 +2,7 @@ import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
+import { errorResponse, jsonResponse } from "./respond.js";
 import { config } from "../config.js";
 import { pool, query } from "../db/client.js";
 import { generateEmbedding, isEmbeddingAvailable, rerankResults } from "../embeddings/client.js";
@@ -397,6 +398,7 @@ export function registerSearchTools(mcpServer: McpServer): void {
     mcpServer,
     "search_context",
     SEARCH_CONTEXT_DESCRIPTION,
+    "read",
     {
       query: z.string().describe("Natural-language query; include specific names."),
       content_types: z
@@ -405,6 +407,7 @@ export function registerSearchTools(mcpServer: McpServer): void {
         .describe("Content types to search (default all)."),
       limit: z
         .number()
+        .int()
         .min(1)
         .max(20)
         .optional()
@@ -443,16 +446,10 @@ export function registerSearchTools(mcpServer: McpServer): void {
     async (args) => {
       const available = await isEmbeddingAvailable();
       if (!available) {
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              error: true,
-              message: "Embedding server is not available. Semantic search is offline. Use search_tasks for keyword-based search.",
-              code: "EMBEDDING_UNAVAILABLE",
-            }),
-          }],
-        };
+        return errorResponse(
+          "Embedding server is not available. Semantic search is offline. Use search_tasks for keyword-based search.",
+          "EMBEDDING_UNAVAILABLE"
+        );
       }
 
       try {
@@ -656,33 +653,29 @@ export function registerSearchTools(mcpServer: McpServer): void {
           // Nothing is shown, so only notices about dropped candidates that
           // could have made the page remain true.
           const kept = keepShownNotices(lifecycleNotices, new Set<string>(), limit);
-          return {
-            content: [{
-              type: "text" as const,
-              text: JSON.stringify({
-                results: [],
-                message: "No results found. Try broadening your query or lowering the similarity threshold.",
-                lifecycle_notices: [...kept.map((n) => n.text), ...systemNotices],
-                redirected: 0,
-                total: 0,
-                ...indexStatus,
-                ...(kept.length > 0
-                  ? {
-                      next_step:
-                        "Notes matched but none is current - read lifecycle_notices before creating a new note on this topic. " +
-                        lifecycleNextStep(kept),
-                    }
-                  : {}),
-                query: args.query,
-                mode: useHybrid ? "hybrid" : "vector",
-                reranked: false,
-                reranker_configured: rerankerEnabled,
-                deduplicated: true,
-                pre_dedup_count: candidateCount,
-                context_envelope: emptyEnvelope(),
-              }),
-            }],
-          };
+          return jsonResponse({
+            found: false,
+            results: [],
+            message: "No results found. Try broadening your query or lowering the similarity threshold.",
+            lifecycle_notices: [...kept.map((n) => n.text), ...systemNotices],
+            redirected: 0,
+            total: 0,
+            ...indexStatus,
+            ...(kept.length > 0
+              ? {
+                  next_step:
+                    "Notes matched but none is current - read lifecycle_notices before creating a new note on this topic. " +
+                    lifecycleNextStep(kept),
+                }
+              : {}),
+            query: args.query,
+            mode: useHybrid ? "hybrid" : "vector",
+            reranked: false,
+            reranker_configured: rerankerEnabled,
+            deduplicated: true,
+            pre_dedup_count: candidateCount,
+            context_envelope: emptyEnvelope(),
+          });
         }
 
         // Deduplicate: collapse near-identical content to oldest source
@@ -770,7 +763,11 @@ export function registerSearchTools(mcpServer: McpServer): void {
         const lifecycleStep = lifecycleNextStep(keptNotices);
         if (lifecycleStep) nextStep += ` ${lifecycleStep}`;
 
+        // Before the results, so that it is read before them.
+        const boundaryNotice = generateBoundaryNotice(envelope);
         const responseData: Record<string, unknown> = {
+          found: true,
+          ...(boundaryNotice ? { boundary_notice: boundaryNotice } : {}),
           results: finalRows.map((r: SearchResultRow & { rerank_score?: number }) => ({
             content_type: r.content_type,
             content_id: r.content_id,
@@ -841,26 +838,9 @@ export function registerSearchTools(mcpServer: McpServer): void {
           };
         }
 
-        // Build MCP content array — prepend boundary notice if detected
-        const contentItems: { type: "text"; text: string }[] = [];
-        const boundaryNotice = generateBoundaryNotice(envelope);
-        if (boundaryNotice) {
-          contentItems.push({ type: "text" as const, text: boundaryNotice });
-        }
-        contentItems.push({ type: "text" as const, text: JSON.stringify(responseData) });
-
-        return { content: contentItems };
+        return jsonResponse(responseData);
       } catch (err) {
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              error: true,
-              message: `Search failed: ${(err as Error).message}`,
-              code: "SEARCH_ERROR",
-            }),
-          }],
-        };
+        return errorResponse(`Search failed: ${(err as Error).message}`, "SEARCH_ERROR");
       }
     }
   );

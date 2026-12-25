@@ -1,7 +1,15 @@
 import { z } from "zod";
-import type { CallToolResult, McpServer, ServerContext } from "@modelcontextprotocol/server";
+import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { config } from "../config.js";
 import { applyEdits, type ContentEdit } from "./note-edits.js";
+import {
+  addTool,
+  errorResponse,
+  failureResponse,
+  uuid,
+  type ToolHandler,
+  type ToolKind,
+} from "./respond.js";
 
 /**
  * Deprecated tool names, kept for ONE release as aliases of their renamed
@@ -41,31 +49,9 @@ export interface LegacyAdapter {
   handler: (args: never) => Promise<CallToolResult>;
 }
 
-/** What a tool implements: parsed arguments and the SDK's request context in, a result out. */
-export type ToolHandler<Shape extends z.ZodRawShape> = (
-  args: z.output<z.ZodObject<Shape>>,
-  ctx: ServerContext
-) => Promise<CallToolResult>;
-
-/**
- * The one place a tool reaches the SDK. `z.object` drops unknown parameters
- * rather than refusing them.
- */
-function register<Shape extends z.ZodRawShape>(
-  mcpServer: McpServer,
-  name: string,
-  description: string,
-  shape: Shape,
-  handler: ToolHandler<Shape>
-): void {
-  mcpServer.registerTool(name, { description, inputSchema: z.object(shape) }, (args, ctx) =>
-    handler(args as z.output<z.ZodObject<Shape>>, ctx)
-  );
-}
-
 /**
  * Register a tool under `name` and, while LEGACY_TOOL_NAMES is on, under each
- * deprecated name from TOOL_ALIASES. An alias gets the same schema and
+ * deprecated name from TOOL_ALIASES. An alias gets the same kind, schema and
  * handler (unless `adapters` supplies one for that old name), the
  * deprecation description, and logs one line per call so remaining callers
  * show up in the server log.
@@ -74,11 +60,12 @@ export function registerTool<Args extends z.ZodRawShape>(
   mcpServer: McpServer,
   name: string,
   description: string,
+  kind: ToolKind,
   schema: Args,
   handler: ToolHandler<Args>,
   adapters: Record<string, LegacyAdapter> = {}
 ): void {
-  register(mcpServer, name, description, schema, handler);
+  addTool(mcpServer, name, description, kind, schema, handler);
   if (!config.legacyToolNames) return;
 
   for (const oldName of legacyNamesFor(name)) {
@@ -89,7 +76,7 @@ export function registerTool<Args extends z.ZodRawShape>(
       console.log(`[deprecated-tool] ${oldName} called; use ${name}`);
       return target(args, ctx);
     }) as ToolHandler<Args>;
-    register(mcpServer, oldName, aliasDescription(name), aliasSchema, aliasHandler);
+    addTool(mcpServer, oldName, aliasDescription(name), kind, aliasSchema, aliasHandler);
   }
 }
 
@@ -106,10 +93,6 @@ export type NoteContentEditor = (
   edit: (content: string) => ContentEdit
 ) => Promise<CallToolResult>;
 
-function legacyJsonResponse(data: unknown): CallToolResult {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
-}
-
 /**
  * The deprecated str_replace_note keeps its OLD contract exactly: single
  * old_str/new_str input, `replacements` as a number, handler-level
@@ -119,7 +102,7 @@ function legacyJsonResponse(data: unknown): CallToolResult {
  */
 export function strReplaceNoteAdapter(editNote: NoteContentEditor): LegacyAdapter {
   const schema = {
-    id: z.string().describe("UUID of the note to edit"),
+    id: uuid().describe("UUID of the note to edit"),
     old_str: z
       .string()
       .describe("Exact text to find (literal, case- and whitespace-sensitive, not a regex)"),
@@ -144,11 +127,7 @@ export function strReplaceNoteAdapter(editNote: NoteContentEditor): LegacyAdapte
 
   const handler = async (args: LegacyArgs): Promise<CallToolResult> => {
     if (!args.old_str) {
-      return legacyJsonResponse({
-        error: true,
-        message: "old_str must be a non-empty string",
-        code: "VALIDATION_ERROR",
-      });
+      return errorResponse("old_str must be a non-empty string", "VALIDATION_ERROR");
     }
     try {
       return await editNote(args.id, args.expected_version, (content): ContentEdit => {
@@ -173,7 +152,7 @@ export function strReplaceNoteAdapter(editNote: NoteContentEditor): LegacyAdapte
         return { ok: true, content: result.content, replacements: result.replacements[0] };
       });
     } catch (err) {
-      return legacyJsonResponse({ error: true, message: (err as Error).message, code: "DB_ERROR" });
+      return failureResponse(err);
     }
   };
 

@@ -978,20 +978,24 @@ describe("MCP Tools", () => {
       expect(retrieved.task_summary).toBeDefined();
     });
 
-    it("memory_deltas in payload is not stored (field removed from schema)", async () => {
-      // The MCP SDK constructs the input schema with z.object() in strip
-      // mode, so memory_deltas is silently dropped before reaching the
-      // handler. Either way, it must not land in the stored file.
-      const result = await storeAndVerify({
-        tone_notes: "no-memory-deltas",
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        memory_deltas: [{ slot: 1, action: "add", content: "ghost" }],
-      } as Record<string, unknown>);
-
-      const filepath = join(TEST_DATA_DIR, "handoffs", result.filename);
-      const raw = await readFile(filepath, "utf-8");
-      const parsed = JSON.parse(raw);
-      expect(parsed.memory_deltas).toBeUndefined();
+    it("memory_deltas in payload is refused by name and nothing is stored (field removed from schema)", async () => {
+      const handoffsDir = join(TEST_DATA_DIR, "handoffs");
+      const before = await readdir(handoffsDir);
+      const res = await mcpPost(
+        jsonrpc("tools/call", {
+          name: "create_handoff",
+          arguments: {
+            tone_notes: "no-memory-deltas",
+            memory_deltas: [{ slot: 1, action: "add", content: "ghost" }],
+          },
+        })
+      );
+      const data = (await parseSseResponse(res)) as any;
+      expect(data.result.isError).toBe(true);
+      const result = JSON.parse(data.result.content[0].text);
+      expect(result.code).toBe("VALIDATION_ERROR");
+      expect(result.parameters).toEqual(["memory_deltas"]);
+      expect(await readdir(handoffsDir)).toEqual(before);
     });
 
     it("historical handoffs with task arrays can be retrieved via get_handoff without error", async () => {

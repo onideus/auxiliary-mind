@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
+import { errorResponse, jsonResponse } from "./respond.js";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { read } from "../storage/json-store.js";
@@ -27,12 +28,6 @@ function parseFilenameTimestamp(filename: string): string | null {
   return `${y}-${mo}-${d}T${h}:${mi}:${s}.${ms}Z`;
 }
 
-function jsonResponse(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data) }],
-  };
-}
-
 // ── Tool Descriptions ──────────────────────────────────────────────
 
 const LIST_HANDOFFS_DESCRIPTION = `List past handoffs as metadata only, newest first, to find a session by date or label; load one with get_handoff.
@@ -51,9 +46,10 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
     mcpServer,
     "list_handoffs",
     LIST_HANDOFFS_DESCRIPTION,
+    "read",
     {
-      limit: z.number().min(1).max(50).optional().default(10).describe("Page size (default 10)."),
-      offset: z.number().min(0).optional().default(0).describe("Entries to skip (default 0)."),
+      limit: z.number().int().min(1).max(50).optional().default(10).describe("Page size (default 10)."),
+      offset: z.number().int().min(0).optional().default(0).describe("Entries to skip (default 0)."),
       after: z.string().optional().describe("ISO date or timestamp: only handoffs stored after it."),
       before: z.string().optional().describe("ISO date or timestamp: only handoffs stored before it."),
     },
@@ -71,7 +67,7 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
         );
       } catch (err: unknown) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return jsonResponse({ handoffs: [], total_count: 0, limit, offset });
+          return jsonResponse({ found: false, handoffs: [], total_count: 0, limit, offset });
         }
         throw err;
       }
@@ -135,6 +131,7 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
       );
 
       return jsonResponse({
+        found: handoffs.length > 0,
         handoffs,
         total_count: totalCount,
         limit,
@@ -148,6 +145,7 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
     mcpServer,
     "get_handoff",
     GET_HANDOFF_DESCRIPTION,
+    "read",
     {
       filename: z.string().describe("Exact filename from list_handoffs."),
       scope: z
@@ -165,11 +163,7 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
         args.filename.includes("..") ||
         !FILENAME_PATTERN.test(args.filename)
       ) {
-        return jsonResponse({
-          error: true,
-          code: "NOT_FOUND",
-          message: "Invalid or unknown filename",
-        });
+        return errorResponse("Invalid or unknown filename", "NOT_FOUND");
       }
 
       const filepath = join(HANDOFFS_DIR(), args.filename);
@@ -180,18 +174,10 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
       try {
         handoff = await read<Handoff>(filepath);
       } catch {
-        return jsonResponse({
-          error: true,
-          code: "PARSE_ERROR",
-          message: "Handoff file exists but could not be parsed",
-        });
+        return errorResponse("Handoff file exists but could not be parsed", "PARSE_ERROR");
       }
       if (!handoff) {
-        return jsonResponse({
-          error: true,
-          code: "NOT_FOUND",
-          message: "Handoff not found",
-        });
+        return errorResponse("Handoff not found", "NOT_FOUND");
       }
 
       const scope = args.scope ?? "full";

@@ -43,4 +43,4 @@ Read before write:
 
 Session labels: set active_context.session_meta.label to YYYY-MM-DD-vNN, the date plus a two-digit counter for that day (for example 2026-04-10-v01), with surface and model when known. On the last write of a session, pass final=true.
 
-Errors come back as JSON {error: true, code, message}; branch on code.`;
+Every reply is one JSON object. An error has error: true, code and message; branch on code. List and search replies have found: false when nothing matched; an error reply means the lookup did not run.`;

@@ -91,7 +91,13 @@ describe.each(CLIENTS)("a client with %s", (_label, version, options) => {
 
       const refused = await client.callTool({ name: "list_handoffs", arguments: { limit: "ten" } });
       expect(refused.isError).toBe(true);
-      expect(JSON.stringify(refused.content)).toContain("limit");
+      const [block, ...rest] = refused.content as Array<{ text: string }>;
+      expect(rest).toEqual([]);
+      expect(JSON.parse(block.text)).toMatchObject({
+        error: true,
+        code: "VALIDATION_ERROR",
+        parameters: ["limit"],
+      });
 
       await expect(client.callTool({ name: "no_such_tool", arguments: {} })).rejects.toMatchObject({
         code: -32602,
