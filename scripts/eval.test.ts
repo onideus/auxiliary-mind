@@ -604,20 +604,64 @@ describe.skipIf(!databasesBefore)("eval runs with a server and Postgres", () => 
     POSTGRES_TIMEOUT
   );
 
-  // A terminal sends Ctrl-C to the whole process group, and tsx passes it on once more.
-  it.skipIf(process.platform === "win32")(
-    "removes its database after Ctrl-C and does not exit as measured",
+  it(
+    "does not drop a database that already has the name",
     async () => {
+      let taken = "";
+      const proxy = await startPostgresProxy(async (message) => {
+        const name = /CREATE DATABASE (auxmind_eval_\w+)/.exec(message)?.[1];
+        if (name) {
+          taken = name;
+          await query(`CREATE DATABASE ${name}`);
+        }
+        return message;
+      });
+      try {
+        const { code, output } = await runEval(["--mode", "keyword"], { env: proxy.env });
+        expect(output).toContain("already exists");
+        expect(code).toBe(2);
+        expect(await evalDatabases()).toContain(taken);
+      } finally {
+        proxy.close();
+        await query(`DROP DATABASE IF EXISTS ${taken}`);
+      }
+    },
+    POSTGRES_TIMEOUT
+  );
+
+  it(
+    "exits 2 when it cannot drop its database",
+    async () => {
+      const proxy = await startPostgresProxy((message) => message.replace("DROP DATABASE", "DROP DATABASX"));
+      try {
+        const { code, output } = await runEval(["--mode", "keyword"], { env: proxy.env });
+        expect(output).toContain("could not drop the database");
+        expect(output).toContain("recall_at_1");
+        expect(code).toBe(2);
+      } finally {
+        proxy.close();
+        for (const name of await evalDatabases()) {
+          if (!databasesBefore!.includes(name)) await query(`DROP DATABASE ${name} WITH (FORCE)`);
+        }
+      }
+    },
+    POSTGRES_TIMEOUT
+  );
+
+  // A terminal sends Ctrl-C to the whole process group, and tsx passes it on once more.
+  it.skipIf(process.platform === "win32").each(["SIGINT", "SIGHUP"] as const)(
+    "removes its database after %s and does not exit as measured",
+    async (signal) => {
       const { child, done } = startEval(["--mode", "keyword"], { detached: true });
       const isNew = (name: string) => !databasesBefore!.includes(name);
       while (child.exitCode === null && !(await evalDatabases()).some(isNew)) {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      process.kill(-child.pid!, "SIGINT");
+      process.kill(-child.pid!, signal);
       const { code, output } = await done;
       expect(output).toContain("cleaning up");
-      // 130 when tsx did not wait for the answer.
-      expect([2, 130]).toContain(code);
+      // Not 2 when tsx did not wait for the answer; null when the signal ended tsx itself.
+      expect([2, 130, null]).toContain(code);
       expect(await evalDatabases()).toEqual(databasesBefore);
     },
     POSTGRES_TIMEOUT

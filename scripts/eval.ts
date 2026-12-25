@@ -15,7 +15,7 @@
  * removed afterwards. Local set: only calls the search tools of the server at
  * --url; nothing from the set or a reply is printed or written to the report.
  *
- * Exit codes: 0 measured, 1 a drop against --compare, 2 could not measure.
+ * Exit codes: 0 measured, 1 a drop against --compare, 2 could not measure or clean up.
  *
  * Nothing from src/ is imported except the spawn helper, so this survives a
  * rewrite of search. Tool names and reply shapes live in eval/adapter.ts.
@@ -246,6 +246,7 @@ function loadBaseline(path: string): Report {
 
 const cleanUpSteps: Array<() => Promise<unknown>> = [];
 let cleaning: Promise<void> | undefined;
+let leftBehind = false;
 
 /** Register before starting the thing to be removed. Throws once clean-up has begun. */
 function onCleanUp(step: () => Promise<unknown>): void {
@@ -260,6 +261,7 @@ function cleanUp(): Promise<void> {
       try {
         await step();
       } catch (err) {
+        leftBehind = true;
         console.error(`[eval] clean-up: ${(err as Error).message}`);
       }
     }
@@ -333,8 +335,9 @@ async function createDatabase(): Promise<string> {
     // An interrupt can arrive while CREATE DATABASE is still running.
     const created = await creating?.then(
       () => true,
-      () => false
+      (err: { code?: string }) => (err.code === "42P04" ? "taken" : false)
     );
+    if (created === "taken") return; // Another database has the name: not ours to drop.
     await runAsAdmin(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`).catch((err: Error) => {
       if (created) throw new Error(`could not drop the database ${database}: ${err.message}`);
     });
@@ -649,7 +652,8 @@ async function abort(reason: string): Promise<void> {
   process.exit(2);
 }
 
-const SIGNALS = ["SIGINT", "SIGTERM"] as const;
+// SIGHUP: the terminal was closed.
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
 const WORKER = "AUXMIND_EVAL_WORKER";
 
 // Stays 2 unless a run gets to its end.
@@ -675,7 +679,8 @@ if (process.env[WORKER] === undefined) {
     void abort(`unexpected error (${printableCode(err?.code)})`);
   });
 
-  process.exitCode = await main(process.argv.slice(2));
+  const code = await main(process.argv.slice(2));
+  process.exitCode = leftBehind ? 2 : code;
   // Only the channel to the first process still keeps this one alive.
   process.removeAllListeners("disconnect");
   if (process.connected) process.disconnect?.();

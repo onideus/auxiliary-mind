@@ -27,7 +27,9 @@ npm run eval -- --mode full --out data/eval/full.json
 npm run eval -- --set local --url http://localhost:3100/mcp
 ```
 
-The synthetic set needs a Postgres server with pgvector, named by the `PG*` variables, and a user that may create databases. The run makes its own database and its own server and removes both at the end, also after Ctrl-C. Full mode also needs an embedding server at `EMBEDDING_URL`; `RERANKER_*` and `ENTITY_GRAPH_*` are passed on. The command reads a `.env` in the checkout for these variables. The server that it starts does not.
+The synthetic set needs a Postgres server with pgvector, named by the `PG*` variables, and a user that may create databases. The run makes its own database and its own server and removes both at the end, also after Ctrl-C or when the terminal is closed. Connect to Postgres directly: a pooler that opens another database than the one asked for is refused. Full mode also needs an embedding server at `EMBEDDING_URL`; `RERANKER_*` and `ENTITY_GRAPH_*` are passed on. The command reads a `.env` in the checkout for these variables. The server that it starts does not. If your `.env` names a deployment, the temporary database is made on that Postgres server, next to the real one, which is not touched.
+
+If the run is killed outright, a database can stay behind. Its name starts with `auxmind_eval_`. Check that no other run is using it, then remove it with `DROP DATABASE`.
 
 Exit codes:
 
@@ -35,7 +37,7 @@ Exit codes:
 |---|---|
 | 0 | Measured, and no drop if `--compare` was given |
 | 1 | Measured, and something got worse than in the `--compare` report |
-| 2 | Could not measure: wrong arguments, no database, an unknown reply, or reports that cannot be compared |
+| 2 | Could not measure: wrong arguments, no database, an unknown reply, or reports that cannot be compared. Also when the temporary database or folder could not be removed |
 
 A run that is stopped from outside can also end with the code of the signal, such as 130.
 
@@ -94,6 +96,8 @@ The report and the output hold case ids, ranks, rates and tool names, and no que
 2. **A change to the set** goes in its own commit, before the search change, with new baselines measured on unchanged search code.
 
 New baselines are written with `--out` in place of `--compare` in the two commands above.
+
+The baselines do not notice everything. For example, a note search that ignores the rank can still pass, because few cases have a wrong record that could come first.
 
 The misses in the baselines are there on purpose. Do not change the set to improve the numbers.
 
