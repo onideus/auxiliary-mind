@@ -68,7 +68,7 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-co
 docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.embeddings.yml --profile embeddings-cpu up -d
 ```
 
-With no `--profile` flag, neither TEI service starts — the application degrades gracefully (semantic search falls back to FTS).
+With no `--profile` flag, neither TEI service starts — the application degrades gracefully: `search_context` returns `EMBEDDING_UNAVAILABLE`, and the keyword search tools (`search_tasks`, `search_notes`, `search_artifacts`) keep working.
 
 **Additional tools:** `search_context`
 
@@ -136,7 +136,7 @@ These six tools are registered only when `ENTITY_TOOLS` resolves on. The default
 - **Search:** Hybrid retrieval (vector + FTS with RRF fusion), optional cross-encoder reranking, entity-aware context envelopes, search alias expansion, date-range filtering
 - **Auth:** Handled externally by [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) — the server itself is unauthenticated and trusts its network boundary
 
-Each component degrades gracefully when unavailable. If Postgres is down, handoffs still work. If the embedding server is unreachable, task, note, and artifact search still works via full-text search; failed embeddings are queued for automatic retry when TEI comes back.
+Each component degrades gracefully when unavailable. If Postgres is down, handoffs still work. If the embedding server is unreachable, task, note, and artifact search still works via full-text search. Every save is queued for indexing together with the item itself, so nothing is missed while the embedding server is down; the queue is worked on after the save, when the server starts, and on the next `search_context`.
 
 ## The Autonomous Pipeline Pattern
 
@@ -698,6 +698,7 @@ See `.env.example` for all configuration options.
 | `EMBEDDING_URL` | `http://embeddings:80` | TEI server endpoint |
 | `EMBEDDING_MODEL` | `nomic-ai/nomic-embed-text-v2-moe` | Embedding model name |
 | `EMBEDDING_DIMENSIONS` | `768` | Embedding vector dimensions |
+| `EMBEDDING_TIMEOUT_MS` | `30000` | Abort budget per embedding call; on timeout an item being indexed stays queued, and a search returns an error |
 | `RERANKER_URL` | — | Cross-encoder reranker endpoint (optional; leave unset to disable) |
 | `RERANKER_TIMEOUT_MS` | `3000` | Abort budget per `/rerank` call; on timeout the search falls back to RRF ordering |
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Model loaded by the reranker service (used by `docker-compose.embeddings.yml`) |
