@@ -194,7 +194,10 @@ while (running) {
 
 // Tool errors arrive as JSON with `error: true`, so check for it on every
 // write. Checking only for one code would let an unrelated error
-// (validation, database) pass as a success.
+// (validation, database) pass as a success. They also set the MCP `isError`
+// flag: `mcp.callTool` here parses the JSON body before it looks at the flag.
+// A client that throws on the flag alone loses `code` and `current`, and
+// cannot tell a conflict from a failure.
 async function claim(candidate: Artifact): Promise<Artifact | null> {
   // expected_status is checked against the locked row: one claim lands, every
   // other claim gets STATUS_CONFLICT.

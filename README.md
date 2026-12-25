@@ -205,6 +205,29 @@ Nine tools were renamed. The old names still work as deprecated aliases for **on
 
 The server also registers three MCP prompts as workflow entry points: `session_start` (load handoff state at conversation start), `architect` (load prior design decisions before architecture discussions), and `plan` (load task and artifact state before planning).
 
+### Replies and errors
+
+Every tool call that reaches a tool is answered with one text block that holds one JSON object. A success is the tool's own fields. An error is
+
+```json
+{ "error": true, "code": "STATUS_CONFLICT", "message": "...", "current": { } }
+```
+
+and also sets the MCP `isError` flag. `code` and `message` are always there; some errors add fields, such as `current` (the record as it is now) or `parameters` (the parameters at fault). Branch on `code`, and read the body before you treat the flag as an exception.
+
+List and search replies carry `found`: `true` when the reply holds at least one item, `false` when the lookup ran and has nothing to show. An error reply has no `found`, because the lookup did not run.
+
+| Code | Meaning |
+|---|---|
+| `VALIDATION_ERROR` | The input is at fault: an unknown or missing parameter, a value out of range, an id that is not a UUID, a text that is too long, or a value the database cannot store. Nothing was written. |
+| `NOT_FOUND` | There is no such record, or nothing is stored yet. |
+| `STATUS_CONFLICT`, `VERSION_CONFLICT`, `HANDOFF_CONFLICT` | The record changed since you read it. Nothing was written: read it again, then retry. |
+| `EXECUTION_ORDER_CONFLICT` | Another artifact of that type already has this `execution_order`. |
+| `DB_ERROR` | PostgreSQL could not be reached or failed. |
+| `INTERNAL_ERROR` | An unexpected failure in the server; the server log has the details. |
+
+Some tools have codes of their own, which their descriptions name. Unknown parameters are refused, never ignored, so a misspelt name cannot be lost. A call to a tool that does not exist is a JSON-RPC error (`-32602`), as the protocol asks.
+
 ## Health Checks
 
 The server exposes two health endpoints:
