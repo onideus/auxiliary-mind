@@ -4,6 +4,7 @@ import { spawnServer, stopServer } from "./helpers/spawn-server.js";
 import { rm, mkdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * Verifies the structured response logger emits one JSON line per /mcp
@@ -243,4 +244,40 @@ describe("Structured response logging", () => {
     // The body is the SSE-formatted response.
     expect((entry.body as string).length).toBeGreaterThan(0);
   });
+
+  it("logs a refused oversized body, whose request cannot be read to the end", async () => {
+    const before = offServer.stdout.length;
+    const res = await fetch(`http://localhost:${offPort}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
+      body: "x".repeat(40 * 1024 * 1024),
+    });
+    expect(res.status).toBe(413);
+    const entries = await waitForLogEntries(offServer.stdout, before, (e) => e.http_status === 413);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ level: "info", status: "error" });
+  });
+
+  it("logs a fault inside the server at level error, with the stack on stderr", async () => {
+    const dataDir = join(process.cwd(), "data", "test-resp-log-fault");
+    await mkdir(dataDir, { recursive: true });
+    const port = await pickFreePort();
+    const preload = fileURLToPath(new URL("./helpers/break-mcp-server.mjs", import.meta.url));
+    const server = spawnLoggedServer(port, dataDir, { NODE_OPTIONS: `--import ${preload}` });
+    try {
+      await waitForServer(`http://localhost:${port}`);
+      const before = server.stdout.length;
+      const res = await mcpPost(`http://localhost:${port}`, { jsonrpc: "2.0", method: "ping", id: 102 });
+      expect(res.status).toBe(500);
+      const entries = await waitForLogEntries(server.stdout, before, (e) => e.request_id === 102);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ level: "error", status: "error", http_status: 500 });
+      const stderr = server.stderr.join("\n");
+      expect(stderr).toContain("[mcp] Error: simulated registration fault\n    at ");
+      expect(stderr).toContain("createMcpServer");
+    } finally {
+      await stopServer(server.proc);
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

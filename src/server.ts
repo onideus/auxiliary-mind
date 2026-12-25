@@ -244,7 +244,9 @@ async function logMcpResponse(opts: ResponseLogOptions): Promise<void> {
     let toolLabel: string | null = null;
     let requestId: unknown = null;
     try {
-      const parsedReq = await opts.requestClone.json();
+      // A refused oversized body is never read to its end, so waiting for it
+      // could wait for ever and lose this log line.
+      const parsedReq = opts.httpStatus === 413 ? null : await opts.requestClone.json();
       toolLabel = deriveToolLabel(parsedReq);
       if (parsedReq && typeof parsedReq === "object") {
         requestId = (parsedReq as Record<string, unknown>).id ?? null;
@@ -285,7 +287,7 @@ async function logMcpResponse(opts: ResponseLogOptions): Promise<void> {
     }
 
     const logEntry: Record<string, unknown> = {
-      level: opts.handlerError ? "error" : "info",
+      level: opts.handlerError || opts.httpStatus >= 500 ? "error" : "info",
       type: "mcp_response",
       correlation_id: opts.correlationId,
       tool: toolLabel,

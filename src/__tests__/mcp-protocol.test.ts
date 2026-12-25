@@ -1,6 +1,13 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Client, StreamableHTTPClientTransport, type ClientOptions } from "@modelcontextprotocol/client";
 import { createMcpHttpHandler, MCP_MAX_REQUEST_BYTES } from "../mcp-handler.js";
+import { createMcpServer } from "../mcp-server.js";
+
+// The real factory, wrapped so one test can make it throw.
+vi.mock("../mcp-server.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../mcp-server.js")>();
+  return { ...real, createMcpServer: vi.fn(real.createMcpServer) };
+});
 
 /**
  * Both protocol generations against the real /mcp handler, in process: no
@@ -125,7 +132,8 @@ describe("refused requests", () => {
   it("accepts a body over the SDK's 4 MiB default and refuses one over the cap", async () => {
     const paddedPing = (bytes: number) =>
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: { _meta: { pad: "x".repeat(bytes) } } });
-    expect((await post(paddedPing(5 * 1024 * 1024))).status).toBe(200);
+    // 15 MiB, not a multiple of the constant: lowering the cap must fail here.
+    expect((await post(paddedPing(15 * 1024 * 1024))).status).toBe(200);
     expect((await post(paddedPing(MCP_MAX_REQUEST_BYTES))).status).toBe(413);
   });
 
@@ -136,6 +144,87 @@ describe("refused requests", () => {
     expect(accepted.status).toBe(200);
     expect(new Set((await sseMessages(accepted)).map((m) => m.id)).size).toBe(100);
     expect((await post(batch(101))).status).toBe(400);
+  });
+});
+
+describe("what the log says", () => {
+  let lines: string[];
+
+  beforeEach(() => {
+    lines = [];
+    for (const method of ["log", "warn", "error"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args) => void lines.push(args.map(String).join(" ")));
+    }
+  });
+  afterEach(() => {
+    for (const method of ["log", "warn", "error"] as const) vi.mocked(console[method]).mockRestore();
+  });
+
+  const batchOf101 = JSON.stringify(Array(101).fill(JSON.parse(PING)));
+  const refusals: Array<[string, string, Record<string, string>, number, string]> = [
+    ["a wrong Accept header", PING, { Accept: "application/json" }, 406, "Not Acceptable"],
+    ["a wrong content type", PING, { "Content-Type": "text/plain" }, 415, "Unsupported Media Type"],
+    ["an unknown protocol version", PING, { "MCP-Protocol-Version": "1999-01-01" }, 400, "1999-01-01"],
+    ["a batch over the limit", batchOf101, {}, 400, "Batch must not exceed 100"],
+    ["a body over the cap", "x".repeat(MCP_MAX_REQUEST_BYTES + 1), {}, 413, "too large"],
+    ["a 2026-07-28 request whose headers do not match", PING, { "MCP-Protocol-Version": "2026-07-28" }, 400, ""],
+  ];
+
+  it.each(refusals)("%s leaves one line with the status and the reason", async (_l, body, headers, status, reason) => {
+    expect((await post(body, headers)).status).toBe(status);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`[mcp] Refused with ${status}: `);
+    expect(lines[0].toLowerCase()).toContain(reason.toLowerCase());
+  });
+
+  it("does not quote a body that is not JSON", async () => {
+    expect((await post('{"content": my private text')).status).toBe(400);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("[mcp] Refused with 400: ");
+    expect(lines[0]).not.toContain("private");
+  });
+
+  it("cuts client text and keeps it on one line without control characters", async () => {
+    const method = `x\n[forged] line\u001b[31m\u009b\u2028${"y".repeat(100_000)}`;
+    const refused = await post(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { name: "t", version: "0" },
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      }),
+      { "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list" }
+    );
+    expect(refused.status).toBe(400);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("[forged] line"); // the case is real: the reason quotes the method
+    expect(lines[0]).not.toMatch(/[\p{C}\p{Zl}\p{Zp}]/u);
+    expect(lines[0].length).toBeLessThan(500);
+  });
+
+  it("logs a fault in the server as an error with its stack, message cut and cleaned", async () => {
+    vi.mocked(createMcpServer).mockImplementationOnce(function brokenFactory() {
+      throw new Error(`simulated\nfault ${"z".repeat(10_000)}`);
+    });
+    expect((await post(PING)).status).toBe(500);
+    expect(console.error).toHaveBeenCalledTimes(1);
+    expect(lines).toHaveLength(1);
+    const [first, ...frames] = lines[0].split("\n");
+    expect(first).toContain("[mcp] Error: simulated fault zzz");
+    expect(first.length).toBeLessThan(500);
+    expect(frames.join("\n")).toContain("brokenFactory");
+  });
+
+  it("stays silent for a request that is served", async () => {
+    await (await post(PING)).text();
+    await (await postModern("tools/list", {})).text();
+    expect(lines).toEqual([]);
   });
 });
 

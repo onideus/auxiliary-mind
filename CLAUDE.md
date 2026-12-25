@@ -104,7 +104,8 @@ src/
                            #   (no listen, migrations, providers or DB connection), so tests
                            #   build the real server in memory
   mcp-handler.ts           # createMcpHttpHandler(): the SDK's HTTP handler for POST /mcp (both protocol
-                           #   generations, event-stream replies, request size cap); side-effect-free
+                           #   generations, event-stream replies, request size cap); logs why a request
+                           #   was refused and the stack of a server fault; side-effect-free
   config.ts                # All env var reads, centralized defaults; resolveEntityToolsEnabled
   storage/
     json-store.ts          # File I/O for handoffs + archiveHandoff (pre-compaction copy)
@@ -206,6 +207,7 @@ src/
                            #   (and instructions) over an SDK in-memory transport (no server
                            #   process, no Postgres)
       embedding-stub.ts    # EmbeddingStub: local embedding server whose answer is set per text
+      break-mcp-server.mjs # Preload that makes building the per-request server throw (log test)
     server.test.ts         # Integration: server spawn + HTTP
     mcp-protocol.test.ts   # In-process: SDK clients of both protocol generations against
                            #   createMcpHttpHandler(), refused requests, stream endings
