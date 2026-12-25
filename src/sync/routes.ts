@@ -1055,11 +1055,13 @@ export function registerSyncRoutes(app: Hono): void {
     // client replays with the same cursor (idempotent). Snapshot loading
     // happens per unique (entity_type, entity_id) so a single entity that
     // changed N times in the window only re-materialises once.
+    // Sort by `changes.seq`: a bare `seq` is the output column, which is text,
+    // and 1000 would come before 999.
     const changesRes = await query<ChangeRow>(
       `SELECT seq::text, entity_type, entity_id, op, changed_at
        FROM changes
        WHERE seq > $1::bigint
-       ORDER BY seq ASC
+       ORDER BY changes.seq ASC
        LIMIT $2`,
       [cursor, limit]
     );
