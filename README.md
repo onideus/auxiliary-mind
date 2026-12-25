@@ -215,7 +215,7 @@ Every tool call that reaches a tool is answered with one text block that holds o
 
 and also sets the MCP `isError` flag. `code` and `message` are always there; some errors add fields, such as `current` (the record as it is now) or `parameters` (the parameters at fault). Branch on `code`, and read the body before you treat the flag as an exception.
 
-List and search replies carry `found`: `true` when the reply holds at least one item, `false` when the lookup ran and has nothing to show. An error reply has no `found`, because the lookup did not run.
+List and search replies carry `found`: `true` when the reply holds at least one item, `false` when the lookup ran and has nothing to show; `next_step` or `total_count` may say why, for example that only retired notes matched or that the page is past the end. An error reply has no `found`, because the lookup did not run.
 
 | Code | Meaning |
 |---|---|
@@ -226,7 +226,7 @@ List and search replies carry `found`: `true` when the reply holds at least one 
 | `DB_ERROR` | PostgreSQL could not be reached or failed. |
 | `INTERNAL_ERROR` | An unexpected failure in the server; the server log has the details. |
 
-Some tools have codes of their own, which their descriptions name. Unknown parameters are refused, so a misspelt name cannot be lost. One exception: a loaded handoff may be sent back whole to `create_handoff` or `update_handoff`. The fields the server had added are then not stored, and the reply names them in `ignored`. A call to a tool that does not exist is a JSON-RPC error (`-32602`), as the protocol asks.
+Some tools have codes of their own; the descriptions name those a caller can act on. Unknown parameters are refused, so a misspelt name cannot be lost. One exception: a loaded handoff may be sent back whole to `create_handoff` or `update_handoff`. The fields the server had added are then not stored, and the reply names them in `ignored`. A call to a tool that does not exist is a JSON-RPC error (`-32602`), as the protocol asks.
 
 ## Health Checks
 
