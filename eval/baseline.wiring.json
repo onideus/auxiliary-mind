@@ -1,0 +1,581 @@
+{
+  "format": 1,
+  "set": "synthetic",
+  "set_sha256": "5548a5beb82318fb5b5e6ac06ed62e3f0ba1dc3567b304c85ff8c5d4658ac804",
+  "mode": "wiring",
+  "commit": "803fe51e4508ac720d6a2ae7542e99bd9be8d880",
+  "measured_at": "2026-12-25T00:11:35.527Z",
+  "tools": {
+    "main": "search_context",
+    "keyword": [
+      "search_notes",
+      "search_tasks",
+      "search_artifacts"
+    ]
+  },
+  "embedding_model": "stand-in",
+  "totals": {
+    "main": {
+      "recall_at_1": 0.6739,
+      "recall_at_5": 0.7826,
+      "recall_at_10": 0.8261,
+      "mrr": 0.7464,
+      "no_record": 0.2,
+      "clean": 0.6667,
+      "answer_shown": 0.4
+    },
+    "keyword": {
+      "recall_at_1": 0.6304,
+      "recall_at_5": 0.6522,
+      "recall_at_10": 0.6522,
+      "mrr": 0.6522,
+      "no_record": 1,
+      "clean": 1,
+      "answer_shown": 1
+    }
+  },
+  "cases": [
+    {
+      "id": "plain-1",
+      "kind": "plain-mention",
+      "main": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "plain-2",
+      "kind": "plain-mention",
+      "main": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "plain-3",
+      "kind": "plain-mention",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "plain-4",
+      "kind": "plain-mention",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "plain-5",
+      "kind": "plain-mention",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "exact-1",
+      "kind": "exact",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "exact-2",
+      "kind": "exact",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": true
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": true
+      }
+    },
+    {
+      "id": "exact-3",
+      "kind": "exact",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "meaning-1",
+      "kind": "meaning",
+      "main": {
+        "ranks": [
+          6
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "meaning-2",
+      "kind": "meaning",
+      "main": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "old-wording-1",
+      "kind": "old-wording",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "old-wording-2",
+      "kind": "old-wording",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "superseded-1",
+      "kind": "superseded",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": true
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": true
+      }
+    },
+    {
+      "id": "superseded-2",
+      "kind": "superseded",
+      "main": {
+        "ranks": [],
+        "no_record": false,
+        "clean": true,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [],
+        "no_record": true,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "expired-1",
+      "kind": "expired",
+      "main": {
+        "ranks": [],
+        "no_record": true,
+        "clean": true,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [],
+        "no_record": true,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "expired-2",
+      "kind": "expired",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "long-1",
+      "kind": "long",
+      "main": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": false
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": true
+      }
+    },
+    {
+      "id": "long-2",
+      "kind": "long",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": false
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": true
+      }
+    },
+    {
+      "id": "long-3",
+      "kind": "long",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": false
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": true
+      }
+    },
+    {
+      "id": "scope-1",
+      "kind": "scope",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": false,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "scope-2",
+      "kind": "scope",
+      "main": {
+        "ranks": [
+          2
+        ],
+        "no_record": null,
+        "clean": false,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "scope-3",
+      "kind": "scope",
+      "main": {
+        "ranks": [
+          2
+        ],
+        "no_record": null,
+        "clean": false,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": true,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "scope-4",
+      "kind": "scope",
+      "main": {
+        "ranks": [
+          1,
+          2
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          2,
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "alias-1",
+      "kind": "alias",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "handoff-1",
+      "kind": "handoff",
+      "main": {
+        "ranks": [
+          1
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [
+          null
+        ],
+        "no_record": null,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "none-1",
+      "kind": "no-record",
+      "main": {
+        "ranks": [],
+        "no_record": false,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [],
+        "no_record": true,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "none-2",
+      "kind": "no-record",
+      "main": {
+        "ranks": [],
+        "no_record": false,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [],
+        "no_record": true,
+        "clean": null,
+        "answer_shown": null
+      }
+    },
+    {
+      "id": "none-3",
+      "kind": "no-record",
+      "main": {
+        "ranks": [],
+        "no_record": false,
+        "clean": null,
+        "answer_shown": null
+      },
+      "keyword": {
+        "ranks": [],
+        "no_record": true,
+        "clean": null,
+        "answer_shown": null
+      }
+    }
+  ]
+}

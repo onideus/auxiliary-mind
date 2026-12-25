@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -21,14 +20,16 @@ import {
   type Report,
   type ResultItem,
 } from "./eval/score.js";
+import { STAND_IN_DIMENSIONS, startStandIn, wordCountVector } from "./eval/stand-in.js";
 
 /**
  * `npm run eval`: scoring, adapter and comparison as pure functions, then the
  * command itself as a process. The Postgres part is skipped when Postgres is
  * unreachable. All content is fictional.
  *
- * The committed baseline is not checked here: that is a run of its own
- * (`npm run eval -- --mode keyword --compare eval/baseline.keyword.json`).
+ * The committed baselines are not checked here: those are runs of their own
+ * (`npm run eval -- --mode keyword --compare eval/baseline.keyword.json`, and
+ * the same for `wiring`).
  */
 
 const PROCESS_TIMEOUT = 60_000;
@@ -52,8 +53,12 @@ interface ProcessResult {
 }
 
 /** Start the command. Asynchronous, so that an in-test HTTP server can answer it. */
-function startEval(args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; detached?: boolean } = {}) {
-  const child: ChildProcess = spawn(process.execPath, [TSX_CLI, join(process.cwd(), "scripts/eval.ts"), ...args], {
+function startEval(
+  args: string[],
+  options: { cwd?: string; checkout?: string; env?: NodeJS.ProcessEnv; detached?: boolean } = {}
+) {
+  const script = join(options.checkout ?? process.cwd(), "scripts/eval.ts");
+  const child: ChildProcess = spawn(process.execPath, [TSX_CLI, script, ...args], {
     cwd: options.cwd ?? process.cwd(),
     env: { ...process.env, ...options.env },
     detached: options.detached ?? false,
@@ -298,6 +303,24 @@ describe("eval comparison", () => {
   });
 });
 
+// ── Stand-in ─────────────────────────────────────────────────────
+
+describe("eval embedding stand-in", () => {
+  const similarity = (a: string, b: string) => {
+    const [left, right] = [wordCountVector(a), wordCountVector(b)];
+    return left.reduce((sum, value, i) => sum + value * right[i], 0);
+  };
+
+  it("measures shared words, whatever their case or order, and ignores the query mark", () => {
+    expect(wordCountVector("lantern")).toHaveLength(STAND_IN_DIMENSIONS);
+    expect(similarity("Brass clock", "clock, brass!")).toBeCloseTo(1);
+    expect(similarity("search_query: lantern", "search_document: lantern")).toBeCloseTo(1);
+    expect(similarity("brass clock", "brass lantern")).toBeCloseTo(0.5);
+    expect(similarity("brass", "lantern")).toBe(0);
+    expect(similarity("", "")).toBe(1);
+  });
+});
+
 // ── The command ──────────────────────────────────────────────────
 
 let work: string;
@@ -311,7 +334,7 @@ describe("eval command line", () => {
     ["--set local without --url", ["--set", "local"], /needs --url/],
     ["--url without --set local", ["--url", "http://127.0.0.1:1/mcp"], /only goes with --set local/],
     ["--set local with --mode", ["--set", "local", "--url", "http://127.0.0.1:1/mcp", "--mode", "full"], /no --mode/],
-    ["an unknown mode", ["--mode", "fast"], /keyword or full/],
+    ["an unknown mode", ["--mode", "fast"], /keyword, wiring or full/],
     ["a missing baseline", ["--mode", "keyword", "--compare", "no-such-file.json"], /missing or is not JSON/],
   ])(
     "exits 2 for %s",
@@ -434,21 +457,6 @@ async function evalDatabases(): Promise<string[]> {
 const databasesBefore = await evalDatabases().catch(() => null);
 if (!databasesBefore) console.log("NOTICE: PostgreSQL not available, the eval runs with a server will be SKIPPED");
 
-/**
- * Stand-in for the embedding server: every word of three letters or more adds
- * to a few hash-chosen dimensions, so texts that share words are similar.
- */
-function wordVector(text: string): number[] {
-  const vector = new Array<number>(768).fill(0);
-  for (const word of text.toLowerCase().replace(/^search_\w+: /, "").match(/[a-z0-9]{3,}/g) ?? []) {
-    const hash = createHash("sha256").update(word).digest();
-    for (let i = 0; i < 8; i++) vector[hash.readUInt16BE(i * 2) % 768] += hash[16 + i] & 1 ? 1 : -1;
-  }
-  const length = Math.hypot(...vector);
-  if (length === 0) vector[0] = 1;
-  return vector.map((value) => value / (length || 1));
-}
-
 describe.skipIf(!databasesBefore)("eval runs with a server and Postgres", () => {
   it(
     "measures the keyword tools, reports a drop, keeps the report free of content and removes its database",
@@ -488,17 +496,10 @@ describe.skipIf(!databasesBefore)("eval runs with a server and Postgres", () => 
   it(
     "measures the main search in full mode",
     async () => {
-      const server = http.createServer(async (req, res) => {
-        const send = (payload: object) =>
-          void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
-        if (req.method === "GET" && req.url === "/health") return send({ status: "ok" });
-        if (req.method !== "POST" || req.url !== "/v1/embeddings") return void res.writeHead(404).end();
-        const inputs = [(await readJson(req)).input].flat() as string[];
-        send({ data: inputs.map((text, index) => ({ index, embedding: wordVector(text) })) });
-      });
+      const standIn = await startStandIn();
       try {
         const out = join(work, "full.json");
-        const env = { EMBEDDING_URL: await listen(server), EMBEDDING_DIMENSIONS: "768", RERANKER_URL: "" };
+        const env = { EMBEDDING_URL: standIn.url, EMBEDDING_DIMENSIONS: String(STAND_IN_DIMENSIONS), RERANKER_URL: "" };
         const { code, output } = await runEval(["--mode", "full", "--out", out], { env });
         expect(output).toContain("mode full");
         expect(code).toBe(0);
@@ -508,9 +509,51 @@ describe.skipIf(!databasesBefore)("eval runs with a server and Postgres", () => 
         expect(ranks("handoff-1")).toEqual([expect.any(Number)]);
         expect(await evalDatabases()).toEqual(databasesBefore);
       } finally {
-        server.closeAllConnections();
-        server.close();
+        await standIn.close();
       }
+    },
+    POSTGRES_TIMEOUT
+  );
+
+  it(
+    "gives the same scores twice in wiring mode, whatever embedding server is configured",
+    async () => {
+      const env = { EMBEDDING_URL: "http://127.0.0.1:1", EMBEDDING_DIMENSIONS: "5", RERANKER_URL: "http://127.0.0.1:1" };
+      const scores: string[] = [];
+      for (const name of ["wiring-1.json", "wiring-2.json"]) {
+        const { code } = await runEval(["--mode", "wiring", "--out", join(work, name)], { env });
+        expect(code).toBe(0);
+        const { mode, embedding_model, totals, cases } = JSON.parse(readFileSync(join(work, name), "utf8")) as Report;
+        expect({ mode, embedding_model }).toEqual({ mode: "wiring", embedding_model: "stand-in" });
+        expect(totals.main).not.toBeNull();
+        scores.push(JSON.stringify({ totals, cases }));
+      }
+      expect(scores[1]).toBe(scores[0]);
+    },
+    POSTGRES_TIMEOUT
+  );
+
+  it(
+    "reports a drop when the main search shows superseded notes",
+    async () => {
+      const baseline = join(work, "wiring-baseline.json");
+      expect((await runEval(["--mode", "wiring", "--out", baseline])).code).toBe(0);
+
+      // A copy of the checkout whose searches ask for superseded notes.
+      const copy = join(work, "copy");
+      for (const path of ["src", "scripts", "eval", "package.json"]) {
+        cpSync(join(process.cwd(), path), join(copy, path), { recursive: true });
+      }
+      symlinkSync(join(process.cwd(), "node_modules"), join(copy, "node_modules"), "junction");
+      const adapter = join(copy, "scripts", "eval", "adapter.ts");
+      const changed = readFileSync(adapter, "utf8").replace("limit: DEPTH,", "limit: DEPTH, include_superseded: true,");
+      expect(changed).toContain("include_superseded: true");
+      writeFileSync(adapter, changed);
+
+      const { code, output } = await runEval(["--mode", "wiring", "--compare", baseline], { cwd: copy, checkout: copy });
+      expect(output).toContain("main superseded-1: clean was true, is not now");
+      expect(code).toBe(1);
+      expect(await evalDatabases()).toEqual(databasesBefore);
     },
     POSTGRES_TIMEOUT
   );

@@ -6,6 +6,7 @@
 |---|---|
 | `golden.synthetic.json` | Fictional records and questions about them |
 | `baseline.keyword.json` | The committed result of a keyword-only run |
+| `baseline.wiring.json` | The committed result of a run with a stand-in for the embedding server |
 
 ## Run it
 
@@ -15,6 +16,9 @@ npm run eval
 
 # Keyword search only, compared with the committed baseline.
 npm run eval -- --mode keyword --compare eval/baseline.keyword.json
+
+# Keyword search and the main search, without a model, compared with the committed baseline.
+npm run eval -- --mode wiring --compare eval/baseline.wiring.json
 
 # Full search, with the report written to a file.
 npm run eval -- --mode full --out data/eval/full.json
@@ -49,7 +53,13 @@ There are two columns. **main** is the main search. **keyword** is the search pe
 
 With `--compare`, a drop is a lower metric, a record that was found and now is not, a `no_record`, `clean` or `answer_shown` that was true and now is not, or a column that became unavailable. Single cases count because one case won can hide one case lost in an average.
 
-Reports of different sets, modes or versions of the set file are refused. Keyword and full reports are never compared with each other. Full numbers also depend on the embedding model, so compare only full reports made with the same one.
+Reports of different sets, modes or versions of the set file are refused. Keyword, wiring and full reports are never compared with each other. Full numbers also depend on the embedding model, so compare only full reports made with the same one.
+
+## What `wiring` measures
+
+The main search needs an embedding server, so keyword mode does not measure it at all. Wiring mode starts a stand-in that has no model: a vector is the count of a text's words, so texts that share words are near each other and the same text gives the same vector on every machine. The main search then runs with everything around the model: filters, redirects, joins, aliases and cut-offs.
+
+It shows that the main search still filters, joins and cuts as before. It says nothing about how well a real model finds things. Never compare a wiring report with a full one, and never commit a full baseline made with a stand-in. `EMBEDDING_*`, `RERANKER_*` and `ENTITY_GRAPH_*` are ignored in this mode.
 
 ## Your own set
 
@@ -80,12 +90,12 @@ The report and the output hold case ids, ranks, rates and tool names, and no que
 
 ## Rules for changes
 
-1. **A change to search** runs the compare. If it wins some cases and loses others on purpose, it commits a new baseline and names the lost cases in its pull request.
-2. **A change to the set** goes in its own commit, before the search change, with a new baseline measured on unchanged search code.
+1. **A change to search** runs the compare against both baselines. If it wins some cases and loses others on purpose, it commits new baselines and names the lost cases in its pull request.
+2. **A change to the set** goes in its own commit, before the search change, with new baselines measured on unchanged search code.
 
-A new baseline is written with `npm run eval -- --mode keyword --out eval/baseline.keyword.json`.
+New baselines are written with `--out` in place of `--compare` in the two commands above.
 
-The misses in the baseline are there on purpose. Do not change the set to improve the numbers.
+The misses in the baselines are there on purpose. Do not change the set to improve the numbers.
 
 - A renamed search tool needs one entry in `scripts/eval/adapter.ts`.
 - If a tool group becomes optional, turn it on in `serverEnv` in `scripts/eval.ts`.

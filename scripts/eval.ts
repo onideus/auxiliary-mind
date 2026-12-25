@@ -8,6 +8,7 @@
  *
  *   npm run eval                                         synthetic set
  *   npm run eval -- --mode keyword --compare eval/baseline.keyword.json
+ *   npm run eval -- --mode wiring --compare eval/baseline.wiring.json
  *   npm run eval -- --set local --url http://localhost:3100/mcp
  *
  * Synthetic set: runs against a server and a database made for this run and
@@ -56,19 +57,20 @@ import {
   type EvalCase,
   type Report,
 } from "./eval/score.js";
+import { STAND_IN_DIMENSIONS, startStandIn, type StandIn } from "./eval/stand-in.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SYNTHETIC_SET = join(ROOT, "eval", "golden.synthetic.json");
 const LOCAL_SET = join("data", "eval", "golden.json");
 
-const USAGE = `Usage: npm run eval -- [--mode keyword|full] [--out <file>] [--compare <report>]
+const USAGE = `Usage: npm run eval -- [--mode keyword|wiring|full] [--out <file>] [--compare <report>]
        npm run eval -- --set local --url <server>/mcp [--out <file>] [--compare <report>]`;
 
 // ── Arguments ────────────────────────────────────────────────────
 
 interface Options {
   set: "synthetic" | "local";
-  mode: "keyword" | "full" | "live";
+  mode: "keyword" | "wiring" | "full" | "live";
   url?: string;
   out?: string;
   compare?: string;
@@ -105,8 +107,8 @@ function parseOptions(argv: string[]): Options {
   }
   if (set !== "synthetic") throw usageError("--set must be synthetic or local");
   if (url !== undefined) throw usageError("--url only goes with --set local: the synthetic set starts its own server");
-  if (mode !== undefined && mode !== "keyword" && mode !== "full") {
-    throw usageError("--mode must be keyword or full");
+  if (mode !== undefined && mode !== "keyword" && mode !== "wiring" && mode !== "full") {
+    throw usageError("--mode must be keyword, wiring or full");
   }
   if (mode === "full" && !process.env.EMBEDDING_URL) throw usageError("--mode full needs EMBEDDING_URL");
   return { set, mode: mode ?? (process.env.EMBEDDING_URL ? "full" : "keyword"), out, compare };
@@ -272,6 +274,8 @@ interface Sandbox {
   database: string;
   port: number;
   mode: Options["mode"];
+  /** Replaces the embedding server of the caller's environment. */
+  embeddingUrl?: string;
 }
 
 /**
@@ -280,13 +284,14 @@ interface Sandbox {
  * server setting that search needs, such as one that turns on an optional tool
  * group, goes here.
  */
-function serverEnv({ dir, database, port, mode }: Sandbox): NodeJS.ProcessEnv {
+function serverEnv({ dir, database, port, mode, embeddingUrl }: Sandbox): NodeJS.ProcessEnv {
   const names = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "SystemRoot"];
   const prefixes = mode === "full" ? /^(PG|EMBEDDING_|RERANKER_|ENTITY_GRAPH_)/ : /^PG/;
   const passed = Object.entries(process.env).filter(([name]) => names.includes(name) || prefixes.test(name));
   return {
     ...Object.fromEntries(passed),
-    ...(mode === "keyword" ? { EMBEDDING_URL: "http://127.0.0.1:1" } : {}),
+    ...(embeddingUrl ? { EMBEDDING_URL: embeddingUrl } : {}),
+    ...(mode === "wiring" ? { EMBEDDING_DIMENSIONS: String(STAND_IN_DIMENSIONS) } : {}),
     PGDATABASE: database,
     MCP_PORT: String(port),
     DATA_DIR: dir,
@@ -442,7 +447,7 @@ async function reindex(env: NodeJS.ProcessEnv): Promise<void> {
     child?.once("error", resolve);
     child?.once("close", resolve);
   });
-  if (code !== 0) throw new UnmeasuredError(`reindex failed; is the server at EMBEDDING_URL running?${errors()}`);
+  if (code !== 0) throw new UnmeasuredError(`reindex failed; is the embedding server running?${errors()}`);
 }
 
 /** Start a server that holds exactly the records of the set. Returns its /mcp address. */
@@ -458,10 +463,19 @@ async function startSandbox(set: GoldenSet, mode: Options["mode"]): Promise<stri
     writeFileSync(join(dir, "handoffs", docId(doc)), JSON.stringify({ stored_at: CREATED_AT, ...doc.content }));
   }
 
-  const env = serverEnv({ dir, database, port: await freePort(), mode });
+  // Nothing listens on port 1, so keyword mode never uses an embedding server that happens to run.
+  let embeddingUrl = mode === "keyword" ? "http://127.0.0.1:1" : undefined;
+  if (mode === "wiring") {
+    let standIn: StandIn | undefined;
+    onCleanUp(async () => standIn?.close());
+    standIn = await startStandIn();
+    embeddingUrl = standIn.url;
+  }
+
+  const env = serverEnv({ dir, database, port: await freePort(), mode, embeddingUrl });
   const url = await startServer(env);
   await insertRecords(database, set.docs);
-  if (mode === "full") await reindex(env);
+  if (mode !== "keyword") await reindex(env);
   return url;
 }
 
@@ -490,7 +504,7 @@ async function measure(url: string, cases: EvalCase[], mode: Options["mode"]) {
         const found = await searchMain(client, tools, testCase);
         if (found) {
           main = scoreCase(testCase, [found]);
-        } else if (mode === "full" || reports.length > 0) {
+        } else if (mode === "full" || mode === "wiring" || reports.length > 0) {
           throw new UnmeasuredError(`${tools.main.name} is unavailable: the server cannot reach its embedding server`);
         } else {
           mainAvailable = false;
@@ -507,6 +521,11 @@ async function measure(url: string, cases: EvalCase[], mode: Options["mode"]) {
   }
 }
 
+function embeddingModel(mode: Options["mode"]): string | null {
+  if (mode === "wiring") return "stand-in";
+  return mode === "full" ? process.env.EMBEDDING_MODEL || "server default" : null;
+}
+
 function buildReport(options: Options, set: GoldenSet, { tools, reports }: Awaited<ReturnType<typeof measure>>): Report {
   const git = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
   const total = (column: (typeof COLUMNS)[number]) => {
@@ -521,7 +540,7 @@ function buildReport(options: Options, set: GoldenSet, { tools, reports }: Await
     commit: git.status === 0 ? git.stdout.trim() : null,
     measured_at: new Date().toISOString(),
     tools: { main: tools.main.name, keyword: tools.keyword.map(({ name }) => name) },
-    embedding_model: options.mode === "full" ? process.env.EMBEDDING_MODEL || "server default" : null,
+    embedding_model: embeddingModel(options.mode),
     totals: { main: total("main"), keyword: total("keyword") },
     cases: reports,
   };
