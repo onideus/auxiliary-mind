@@ -515,6 +515,7 @@ Every tag is one multi-platform image, and Docker picks the architecture. A rele
 Every GitHub Release carries these files for downstream consumers:
 
 - **`RELEASE_NOTES.md`**, also the release description. It has:
+  - the version's section of `CHANGELOG.md`;
   - the image tags, platforms and pinnable digest;
   - what the release fixed: the known vulnerabilities in the previous release's amd64 image that this one no longer has (both scanned with the same data), the CodeQL alerts closed, and security-related PRs;
   - what is new: vulnerabilities in packages added or changed since the previous release;
@@ -531,6 +532,13 @@ Insecure images never reach the registry — the image is built only after `ci` 
 
 **Versions** live in git tags and the image, not in `package.json` (frozen at `0.0.0-development`). Unreleased images report `0.0.0-sha.<hash>` from `/health`; a released image reports its version, because the release sets `APP_VERSION` on the tested image without touching its code layers.
 
+**Before a stable release**, `main` needs two things, and the release stops before it publishes anything if one is missing:
+
+1. `CHANGELOG.md` has a section for the version: rename `## [Unreleased]` to `## [<version>] - <date>`, add an empty Unreleased above it, and update the compare links at the bottom.
+2. Every compose file, script and guide that names the image uses the right tag: `latest` for a 0.x version, the major version (`1`) from 1.0.0 on. That way a compose file someone keeps never jumps to the next major version.
+
+A dry run checks both. A prerelease needs neither.
+
 **To cut a release:** Actions → **release** → **Run workflow**, choose patch / minor / major, run. Or:
 
 ```bash
@@ -539,13 +547,11 @@ gh workflow run release.yml -f version=0.13.0-rc.1      # exact version; prerele
 gh workflow run release.yml -f bump=minor -f dry_run=true  # validate everything, publish nothing
 ```
 
-A stable release first checks which tag `docker-compose.yml` and the example below name: `latest` for a 0.x version, the major version (`1`) from 1.0.0 on. That way a compose file someone keeps never jumps to the next major version. If the tag is wrong, the release stops before it publishes anything.
-
 If newer commits on `main` have no image yet (ci failed, or `image.yml` is still running), the release uses the newest commit that has one and warns about the ones it skipped. Pass `-f source_sha=<commit>` to choose a commit explicitly.
 
 **Cleanup:** `cleanup.yml` runs weekly. It keeps every image with a tag that does not start with `sha-`, everything newer than 90 days, and every part that a kept image lists. Everything else, untagged leftovers included, is up for deletion. If it cannot read the full picture from the registry, it deletes nothing and fails. The `release-<version>-<arch>` tags are kept for good, also those of a release that failed.
 
-**Deleting is off until you turn it on.** Until the repository variable `CLEANUP_DELETE` is `true`, every run, scheduled or manual, only lists what it would delete. Read a dry run first, then turn it on:
+**Deleting is off until you turn it on.** Until the repository variable `CLEANUP_DELETE` is `true`, every run, scheduled or manual, only lists what it would delete. Leave it off until after 1.0.0. Storage for a public package is free, so deleting only tidies the package page. When you want it, read a dry run first, then turn it on:
 
 ```bash
 gh workflow run cleanup.yml                         # list, delete nothing

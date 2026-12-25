@@ -2,7 +2,7 @@ services:
   auxiliary-mind:
     # build: .  # Uncomment for local builds, comment out 'image:' below
     # Follows `latest` until 1.0.0, and the major version (`1`) after that, so a
-    # copy of this file never jumps to the next major. release.yml checks it.
+    # copy of this file never jumps to the next major. The release workflow checks it.
     image: ghcr.io/onideus/auxiliary-mind:latest
     container_name: auxiliary-mind
     restart: unless-stopped

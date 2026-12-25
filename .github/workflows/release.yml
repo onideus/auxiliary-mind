@@ -6,6 +6,9 @@ name: release
 #      or an exact version (e.g. 0.13.0-rc.1) when one is given.
 #   2. Picks the image: the newest commit on main that has a sha-<short> image.
 #      An image exists only if ci passed and image.yml's Trivy scan passed.
+#      A stable version also needs its own section in CHANGELOG.md at that
+#      commit, and the right image tag in the compose files and guides
+#      (.github/scripts/check-release-commit.sh).
 #   3. Re-scans that exact image with Trivy and today's vulnerability data, so a
 #      CVE published since the merge blocks the release.
 #   4. Stamps the version onto the tested image without rebuilding it: the new
@@ -13,7 +16,8 @@ name: release
 #   5. Starts the stamped image and requires /health to report the new version.
 #   6. Produces the release files: a CycloneDX SBOM and a full Trivy JSON report
 #      of each architecture's image, and RELEASE_NOTES.md
-#      (.github/scripts/release-notes.mjs): changes since the previous release
+#      (.github/scripts/release-notes.mjs): the version's CHANGELOG.md section,
+#      then the merged changes since the previous release
 #      grouped by type, security alerts fixed, the scan results and the digest.
 #   7. Joins both architectures under <version>, points the floating tags
 #      (<major>.<minor>, <major> from 1.0 on, latest) at that same digest, tags
@@ -234,24 +238,14 @@ jobs:
           echo "v${VERSION} publishes these image tags:"
           node .github/scripts/image-tags.mjs
 
-      # Someone who keeps the published compose file must never be moved to the
-      # next major version, so the released commit has to name the right tag.
-      - name: Check the tag the compose files and README name
+      # A dry run checks this too, so a missing changelog section or a wrong
+      # image tag shows up before the day of the release.
+      - name: Check the changelog and the image tag people follow
         if: ${{ steps.version.outputs.prerelease == 'false' }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
           FULL_SHA: ${{ steps.source.outputs.full_sha }}
-        run: |
-          set -euo pipefail
-          NEEDED="${VERSION%%.*}"
-          [ "$NEEDED" = "0" ] && NEEDED=latest
-          FOUND=$(git grep -hoE 'image: +ghcr\.io/onideus/auxiliary-mind:[A-Za-z0-9._-]+' "$FULL_SHA" \
-            -- 'docker-compose*.yml' 'compose*.yaml' README.md | sed 's/.*://' | sort -u | paste -sd ' ' - || true)
-          if [ "$FOUND" != "$NEEDED" ]; then
-            echo "::error::v${VERSION} needs the image tag '${NEEDED}' in the compose files and README, but ${FULL_SHA:0:7} has '${FOUND:-none}'. Change it on main, wait for the image, and release that commit."
-            exit 1
-          fi
-          echo "The compose files and README name ':${FOUND}'."
+        run: bash .github/scripts/check-release-commit.sh
 
   image:
     needs: plan

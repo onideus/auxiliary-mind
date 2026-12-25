@@ -9,6 +9,24 @@ const SCRIPT = fileURLToPath(new URL("./release-notes.mjs", import.meta.url));
 const finding = (id, severity, fixed) => ({
   VulnerabilityID: id, PkgName: "pkg", InstalledVersion: "1", Severity: severity, ...(fixed && { FixedVersion: fixed }),
 });
+const CHANGELOG = `# Changelog
+
+## [Unreleased]
+
+- Not released yet.
+
+## [1.0.0] - 2027-01-01
+
+### Changed
+
+- **Breaking:** Read [the guide](docs/guide.md#start) and [the site](https://example.com/a).
+
+## [0.15.0] - 2026-12-31
+
+- Older.
+
+[Unreleased]: https://example.com/compare
+`;
 
 describe("release-notes", () => {
   let dir;
@@ -20,9 +38,11 @@ describe("release-notes", () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "release-notes-"));
     git("init", "-q");
+    writeFileSync(join(dir, "CHANGELOG.md"), CHANGELOG);
+    git("add", "-A");
     git(
       "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-      "commit", "-q", "--allow-empty", "-m", "feat: first (#1)",
+      "commit", "-q", "-m", "feat: first (#1)",
     );
     git("update-ref", "refs/remotes/origin/main", "HEAD");
     sha = git("rev-parse", "HEAD");
@@ -60,5 +80,26 @@ describe("release-notes", () => {
     const text = notes();
     expect(text).toContain("Platforms: linux/amd64.\n");
     expect(text).not.toContain("arm64");
+  });
+
+  it("puts the changelog section of this version first, with links that work on the release page", () => {
+    const text = notes();
+    expect(text).toContain("## What changed\n\n### Changed\n\n- **Breaking:** Read ");
+    expect(text).toContain(`[the guide](https://github.com/o/p/blob/${sha}/docs/guide.md#start) and [the site](https://example.com/a).`);
+    expect(text.indexOf("## What changed")).toBeLessThan(text.indexOf("## Image"));
+    expect(text.indexOf("## Image")).toBeLessThan(text.indexOf("## Merged changes"));
+    expect(text).not.toContain("Not released yet");
+    expect(text).not.toContain("Older");
+  });
+
+  it("stops the last section at the link list", () => {
+    const text = notes({ VERSION: "0.15.0" });
+    expect(text).toContain("## What changed\n\n- Older.\n\n## Image");
+  });
+
+  it("leaves the section out for a version the changelog does not have", () => {
+    const text = notes({ VERSION: "1.0.0-rc.1" });
+    expect(text).not.toContain("## What changed");
+    expect(text).toContain("## Merged changes");
   });
 });

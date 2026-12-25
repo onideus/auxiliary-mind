@@ -1,4 +1,5 @@
-// Builds RELEASE_NOTES.md for release.yml: what changed since the previous
+// Builds RELEASE_NOTES.md for release.yml: the version's section of CHANGELOG.md
+// at the released commit, if it has one, then what changed since the previous
 // release (from squash-merge subjects, grouped by conventional-commit prefix),
 // the security alerts fixed in that window, the release-time Trivy result,
 // and the exact image. No dependencies: runs on the runner's Node.
@@ -70,6 +71,28 @@ const commits = git("log", "--first-parent", "--format=%H%x09%cI%x09%s", range)
     const [sha, date, ...rest] = line.split("\t");
     return { sha, date, subject: rest.join("\t") };
   });
+
+// ── This version's section of CHANGELOG.md, written for people who run it ────
+function changelogSection() {
+  let text;
+  try {
+    text = execFileSync("git", ["show", `${FULL_SHA}:CHANGELOG.md`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return ""; // no changelog; release.yml refuses that for a stable version
+  }
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((l) => l.startsWith(`## [${VERSION}]`));
+  if (start < 0) return "";
+  const rest = lines.slice(start + 1);
+  // Up to the next version, or the link list at the end of the file.
+  const end = rest.findIndex((l) => /^## |^\[[^\]]+\]: /.test(l));
+  return (end < 0 ? rest : rest.slice(0, end))
+    .join("\n")
+    .trim()
+    // Links are relative to the repository; the notes are shown elsewhere.
+    .replace(/\]\((?![a-z][a-z0-9+.-]*:|#|\/)([^)]+)\)/gi, `](${repoUrl}/blob/${FULL_SHA}/$1)`);
+}
+const changelog = changelogSection();
 
 // ── Categorise squash-merge subjects ─────────────────────────────────────────
 const SECTIONS = [
@@ -248,6 +271,8 @@ out.push(
   "",
 );
 
+if (changelog) out.push("## What changed", "", changelog, "");
+
 out.push("## Image", "");
 out.push("```bash", `docker pull ${IMAGE}:${VERSION}`, "```", "");
 out.push(
@@ -316,7 +341,7 @@ if (imageFixed) {
 }
 out.push("### Release scan", "", ...scanLines);
 
-out.push("## Changes", "");
+out.push("## Merged changes", "");
 let any = false;
 for (const [key, heading] of SECTIONS) {
   if (key === "security") continue; // listed under Security above
