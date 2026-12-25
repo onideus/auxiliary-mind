@@ -1261,7 +1261,7 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
           error: true,
           code: "CONTENT_HASH_MISMATCH",
           message:
-            "Stored content_hash does not match this ready artifact's content. Nothing was written. Move a ready artifact to draft to review it and promote it again (an executing one: to ready first), or set it to superseded.",
+            "Stored content_hash does not match this ready artifact's content. Nothing was written. Move a ready artifact to draft to review it and promote it again, or set it to superseded.",
         });
         expect(await storedRow(id)).toEqual(before);
       });
@@ -1313,11 +1313,25 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
         );
       });
 
-      it("cannot move from executing to completed", async () => {
+      it("takes metadata while executing and completes, and keeps its old hash", async () => {
         const id = await seedMismatched("executing");
-        const result = await callTool("update_artifact", { id, status: "completed" });
-        expect(result.code).toBe("CONTENT_HASH_MISMATCH");
-        expect((await storedRow(id)).status).toBe("executing");
+        const noted = await callTool("update_artifact", { id, metadata: { pr_number: 7 } });
+        expect(noted.metadata).toEqual({ content_hash: sha256(APPROVED), pr_number: 7 });
+
+        const done = await callTool("update_artifact", {
+          id,
+          status: "completed",
+          expected_status: "executing",
+        });
+        expect(done.status).toBe("completed");
+        expect(done.metadata).toEqual({ content_hash: sha256(APPROVED), pr_number: 7 });
+      });
+
+      it("takes a title edit once completed, and keeps its old hash", async () => {
+        const id = await seedMismatched("completed");
+        const result = await callTool("update_artifact", { id, title: "Renamed" });
+        expect(result.title).toBe("Renamed");
+        expect(result.metadata.content_hash).toBe(sha256(APPROVED));
       });
 
       it("moves from executing to ready with its old hash, and from there to draft", async () => {

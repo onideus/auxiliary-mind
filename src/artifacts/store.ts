@@ -179,10 +179,11 @@ function hashOf(content: string | null): HashChange {
  * write must be refused.
  *
  * A locked row's hash is evidence of what was approved, so a hash that does
- * not match the content is reported, never replaced. Three moves stay open as
- * the way out: ready → draft (stores the hash of the current content, for a
- * new review), executing → ready (keeps the hash; the row can then move to
- * draft) and any status → superseded (keeps the hash).
+ * not match the content is never silently replaced. A `ready` row with such a
+ * hash refuses the write, because the next step is to run it; two moves stay
+ * open: draft (stores the hash of the current content, for a new review) and
+ * superseded. An `executing` or `completed` row takes the write and keeps the
+ * hash: refusing would protect nothing and lose the record of the run.
  */
 function planHash(current: ArtifactRow, patch: ArtifactPatch): HashChange | "mismatch" {
   const stored = storedContentHash(current);
@@ -194,9 +195,8 @@ function planHash(current: ArtifactRow, patch: ArtifactPatch): HashChange | "mis
     const actual = computeContentHash(current.content);
     if (stored === undefined) return { kind: "set", hash: actual };
     if (stored === actual) return { kind: "keep" };
-    if (patch.status === "superseded") return { kind: "keep" };
-    if (current.status === "executing" && patch.status === "ready") return { kind: "keep" };
-    if (current.status === "ready" && patch.status === "draft") return { kind: "set", hash: actual };
+    if (current.status !== "ready" || patch.status === "superseded") return { kind: "keep" };
+    if (patch.status === "draft") return { kind: "set", hash: actual };
     return "mismatch";
   }
 

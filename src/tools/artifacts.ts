@@ -91,7 +91,7 @@ function writeConflictResponse(
       );
     case "content_hash_mismatch":
       return errorResponse(
-        `Stored content_hash does not match this ${conflict.current.status} artifact's content. Nothing was written. Move a ready artifact to draft to review it and promote it again (an executing one: to ready first), or set it to superseded.`,
+        `Stored content_hash does not match this ${conflict.current.status} artifact's content. Nothing was written. Move a ready artifact to draft to review it and promote it again, or set it to superseded.`,
         code
       );
     case "stale_base":

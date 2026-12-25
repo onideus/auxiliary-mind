@@ -109,13 +109,14 @@ Pointer shape is intentionally free-form (`{type: "git", repo, branch, path}`, `
 
 Once an artifact is `ready`, `executing`, or `completed`, its content is immutable. Any write that includes `content` is refused with `CANNOT_MODIFY_LOCKED_ARTIFACT`, even when the same write also moves the artifact to `draft`, and `/sync/push` also refuses to delete it. Title, tags, scope, pointer, `execution_order` and `metadata` stay editable. The rules are the same for the MCP tools and `/sync/push`.
 
-The `content_hash` (SHA-256, stored in `metadata`) is computed by the server from the stored content. Any caller-supplied `content_hash` is stripped before merge on both `create_artifact` and `update_artifact`. While an artifact is locked, the server checks the stored hash on every update instead of recomputing it. If hash and content disagree, the update is refused with `CONTENT_HASH_MISMATCH` and nothing is written, so an artifact whose content is not what was approved cannot be claimed. Three moves still work:
+The `content_hash` (SHA-256, stored in `metadata`) is computed by the server from the stored content. Any caller-supplied `content_hash` is stripped before merge on both `create_artifact` and `update_artifact`. While an artifact is locked, the server checks the stored hash on every update instead of recomputing it. If hash and content of a `ready` artifact disagree, the update is refused with `CONTENT_HASH_MISMATCH` and nothing is written, so an artifact whose content is not what was approved cannot be claimed. Two moves still work:
 
 | Move | Stored hash |
 |---|---|
 | `ready` → `draft` | Recomputed from the current content, for a new review and promotion |
-| `executing` → `ready` | Kept. The artifact still cannot be claimed, but it can now move to `draft` |
-| any status → `superseded` | Kept. This retires the artifact |
+| `ready` → `superseded` | Kept. This retires the artifact |
+
+An `executing` or `completed` artifact whose hash and content disagree takes updates as usual, so the record of the run is not lost. Its stored hash is kept: it still says what was approved.
 
 Reverting a matching artifact to `draft` keeps its hash. In `draft`, every update recomputes the hash; it is removed when no content is left.
 
@@ -138,25 +139,15 @@ WHERE status IN ('ready', 'executing', 'completed')
 
 **Why such rows exist.** Before this version, `/sync/push` could change the content of a locked artifact without updating the hash, and the next `update_artifact` call recomputed it.
 
-**What a listed row does after the upgrade.** It refuses every update with `CONTENT_HASH_MISMATCH`, except three moves: `ready` to `draft`, `executing` to `ready`, and any status to `superseded`. So a `ready` one cannot be claimed and an `executing` one cannot be completed.
+**What a listed row does after the upgrade.** A `ready` one refuses every update with `CONTENT_HASH_MISMATCH`, except the moves to `draft` and `superseded`, so it cannot be claimed. An `executing` or `completed` one takes updates as before and keeps its stored hash. `GET /sync/content/:content_hash` does not serve the content of any of them.
 
-**Before upgrading.** Let `executing` artifacts finish. For each listed row whose current content is the content you want, make any `update_artifact` call on it (a metadata key is enough); the old version recomputes the hash.
+**Before upgrading.** For each listed row whose current content is the content you want, make any `update_artifact` call on it (a metadata key is enough); the old version recomputes the hash.
 
 **After upgrading.**
 
 - Move a `ready` row to `draft`, review it, and promote it again.
-- Move an `executing` row to `ready` first, then to `draft`.
+- An `executing` or `completed` row needs nothing. If an `executing` one goes back to `ready`, treat it as above.
 - Set any row to `superseded` to retire it. Artifacts that depend on it then count it as satisfied and can run, so check its dependents first.
-- To keep a `completed` row editable, or to let an `executing` one complete, correct its hash directly once you have checked the content:
-
-```sql
-UPDATE artifacts
-SET metadata = jsonb_set(metadata, '{content_hash}',
-      to_jsonb(encode(sha256(convert_to(content, 'UTF8')), 'hex')))
-WHERE id = '<artifact id>';
-```
-
-This statement writes no change-log row, so sync clients see the new hash at the row's next change. It does move `updated_at`, so a client's next push for that row with `base_updated_at` gets `STALE_BASE` once.
 
 ## Pipeline metadata contract
 

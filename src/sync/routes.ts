@@ -58,9 +58,9 @@ import { HANDOFFS_DIR } from "../tools/handoff.js";
  * Artifact rules on push, the same as on update_artifact: status transitions
  * are enforced (INVALID_STATUS_TRANSITION); while an artifact is ready,
  * executing or completed, an update that carries `content` and a delete are
- * refused (CANNOT_MODIFY_LOCKED_ARTIFACT); a locked artifact whose stored
+ * refused (CANNOT_MODIFY_LOCKED_ARTIFACT); a ready artifact whose stored
  * content_hash does not match its content refuses updates, apart from the
- * moves that lead out of that state (CONTENT_HASH_MISMATCH). These are per-op
+ * moves to draft and superseded (CONTENT_HASH_MISMATCH). These are per-op
  * `conflict` results with the current row. A blank `artifact_type`, or
  * clearing the only content of an artifact without a pointer, is a per-op
  * `error` (VALIDATION_ERROR).
