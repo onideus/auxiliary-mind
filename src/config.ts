@@ -86,6 +86,13 @@ export const config = {
     const v = parseInt(process.env.EMBEDDING_TIMEOUT_MS ?? "30000", 10);
     return Number.isFinite(v) && v > 0 ? v : 30000;
   })(),
+  // How often the server looks for queued items to index. 0 turns the timer
+  // off. Anything but a whole number uses the default. The upper limit is that
+  // of setInterval(), which would otherwise fire without a pause.
+  embeddingDrainIntervalMs: (function () {
+    const raw = (process.env.EMBEDDING_DRAIN_INTERVAL_MS ?? "").trim();
+    return /^\d+$/.test(raw) ? Math.min(Number(raw), 2 ** 31 - 1) : 60_000;
+  })(),
   entitySeedPath: process.env.ENTITY_SEED_PATH ?? "./data/entities.seed.json",
   searchAliasPath: process.env.SEARCH_ALIAS_PATH ?? "./data/search-aliases.json",
   rerankerUrl: process.env.RERANKER_URL ?? null,

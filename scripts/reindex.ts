@@ -22,7 +22,9 @@
  *      not re-processed by the full pass below. The drain never touches handoff
  *      rows from this script, whatever the flags: they are excluded in its
  *      select, so they are neither read nor deleted.
- *   5. Re-embed the selected types and print the counts.
+ *   5. Re-embed the selected types and print the counts. The server may keep
+ *      running: an item that changes meanwhile is queued again, and counts as
+ *      indexed.
  *
  * Why the drain skips handoff rows, and why DATA_DIR matters: the drain reads
  * a queued handoff from DATA_DIR/handoffs/<file> and deletes the row when the
@@ -34,12 +36,13 @@
  * handoff rows are drained later by the server, which has the right DATA_DIR.
  * Handoff files are read only when handoffs are requested.
  *
- * Handoffs are skipped unless asked for twice. Reindexing a handoff deletes
- * its `<filename>#%` rows from `embeddings` and re-inserts from the file as it
- * is on disk now; for a compacted handoff that overwrites the pre-compaction
- * chunk text, which is the only recovery source scripts/rehydrate-handoffs.ts
- * has. Run `npm run audit-compaction` (and rehydration, if it reports
- * RECOVERABLE files) before reindexing handoffs.
+ * Handoffs are skipped unless asked for twice, because of DATA_DIR: the files
+ * there replace what the index holds under the same names, so it must be the
+ * deployment's directory. Compacted files are safe to reindex: the archived
+ * original (DATA_DIR/handoffs/archive/) is indexed, and where there is none, the
+ * rows that the index already has are left alone and the file is counted as
+ * skipped. Those rows are then the only copy of the text;
+ * scripts/rehydrate-handoffs.ts can write it to a file.
  *
  * Usage:
  *   npm run reindex                                      # tasks, notes, artifacts
@@ -67,9 +70,11 @@
  *   2  Usage error (including `--types handoff` without `--include-handoffs`),
  *      refused before any file, database or embedding-server access.
  *
- * A row that keeps failing at drain time stays queued (there is no retry cap)
- * and fails every run. Once you have read its last_error and decided it should
- * go, clear it by hand:
+ * The drain also takes rows that the server leaves alone for now because they
+ * failed before. A row that keeps failing stays queued and fails every run. The
+ * server tries it at least once a day, so it goes away by itself once its item
+ * can be embedded, for example after the input limit of the embedding server
+ * was raised. To clear it by hand after reading its last_error:
  *   DELETE FROM pending_embeddings WHERE content_type = '<type>' AND content_id = '<id>';
  * As long as the item is not indexed, the row comes back at the next server
  * start: the server queues every item that is neither indexed nor queued.
@@ -112,12 +117,12 @@ export const DEFAULT_TYPES: ReindexType[] = ["task", "note", "artifact"];
 
 export const HANDOFF_WARNING =
   "Reindexing handoffs is refused without --include-handoffs.\n" +
-  "Do not reindex handoffs while compacted files are still awaiting recovery: reindexing a\n" +
-  "handoff deletes its <filename>#% rows from embeddings and re-inserts from what is on disk\n" +
-  "now. For an already-compacted file that overwrites the pre-compaction chunk text, which is\n" +
-  "the only recovery source scripts/rehydrate-handoffs.ts has. Run the audit and rehydration\n" +
-  "scripts first (npm run audit-compaction, npm run rehydrate-handoffs), then re-run with\n" +
-  "--types handoff --include-handoffs.";
+  "Handoffs are read from DATA_DIR/handoffs, and the files there replace what the index holds\n" +
+  "under the same names. In a checkout DATA_DIR defaults to ./data: point it at the deployment's\n" +
+  "data directory, then re-run with --types handoff --include-handoffs.\n" +
+  "Compacted files are safe: their archived original is indexed, and where there is none, the\n" +
+  "pre-compaction chunk text in the index is left alone. It is then the only copy;\n" +
+  "npm run rehydrate-handoffs writes it to a file.";
 
 const USAGE =
   "Usage: npm run reindex -- [--types task,note,artifact,handoff] [--include-handoffs]\n" +

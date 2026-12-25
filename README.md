@@ -34,7 +34,7 @@ docker compose up -d
 
 > **Retention.** Handoff files are retained indefinitely by default (`RETENTION_COUNT=0`). For long-lived deployments, set `RETENTION_COUNT` to a positive number (e.g., `5000`) to cap disk growth — older handoffs are pruned along with their search-index entries. The tradeoff: higher retention keeps more history searchable; lower retention keeps the disk footprint tight.
 >
-> **Compaction.** After each `create_handoff`, the handoff it supersedes may be rewritten to keep the working set small. This rewrite is **lossy**: `active_context` is collapsed to a single `compacted_summary` line, and the original prose survives only as chunks in the embeddings index (and is destroyed there too if a handoff reindex — `npm run reindex -- --types handoff --include-handoffs` — re-reads the already-compacted file). `COMPACTION_MODE` decides what happens:
+> **Compaction.** After each `create_handoff`, the handoff it supersedes may be rewritten to keep the working set small. This rewrite is **lossy**: `active_context` is collapsed to a single `compacted_summary` line, and unless a copy is kept, the original prose survives only as chunks in the embeddings index. Indexing a compacted handoff again uses the archived original, and leaves the index as it is where there is none. `COMPACTION_MODE` decides what happens:
 >
 > | Mode | Behaviour |
 > |---|---|
@@ -72,7 +72,7 @@ With no `--profile` flag, neither TEI service starts — the application degrade
 
 **Additional tools:** `search_context`
 
-**Rebuilding the index.** `npm run reindex` re-embeds tasks, notes and artifacts (it is an operator script, not an MCP tool). Run it from a source checkout with `EMBEDDING_URL`, the `PG*` variables and `DATA_DIR` pointed at the deployment — for example `localhost` with the host ports your compose file publishes for the embedding server and Postgres. `--types task,note` narrows it. Handoffs are skipped unless you pass both `--types handoff` and `--include-handoffs`: reindexing a compacted handoff overwrites the only copy of its pre-compaction text in the index, so run `npm run audit-compaction` first.
+**Rebuilding the index.** `npm run reindex` re-embeds tasks, notes and artifacts (it is an operator script, not an MCP tool). Run it from a source checkout with `EMBEDDING_URL`, the `PG*` variables and `DATA_DIR` pointed at the deployment — for example `localhost` with the host ports your compose file publishes for the embedding server and Postgres. `--types task,note` narrows it. Handoffs are skipped unless you pass both `--types handoff` and `--include-handoffs`, because they are read from `DATA_DIR`, which must be the deployment's. For a compacted handoff the archived original is indexed; where there is none, the index keeps what it has and the file is counted as skipped.
 
 The TEI server can run on a separate machine — just point `EMBEDDING_URL` to its address. This is the recommended setup if your main server doesn't have a GPU.
 
@@ -136,7 +136,7 @@ These six tools are registered only when `ENTITY_TOOLS` resolves on. The default
 - **Search:** Hybrid retrieval (vector + FTS with RRF fusion), optional cross-encoder reranking, entity-aware context envelopes, search alias expansion, date-range filtering
 - **Auth:** Handled externally by [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) — the server itself is unauthenticated and trusts its network boundary
 
-Each component degrades gracefully when unavailable. If Postgres is down, handoffs still work. If the embedding server is unreachable, task, note, and artifact search still works via full-text search. Every save is queued for indexing together with the item itself, so nothing is missed while the embedding server is down; the queue is worked on after the save, when the server starts, and on the next `search_context`.
+Each component degrades gracefully when unavailable. If Postgres is down, handoffs still work. If the embedding server is unreachable, task, note, and artifact search still works via full-text search. Every save is queued for indexing together with the item itself, so nothing is missed while the embedding server is down; the queue is worked on after the save, when the server starts, every minute after that (`EMBEDDING_DRAIN_INTERVAL_MS`), and on a `search_context`. An item that keeps failing is tried less often, at least once a day. While anything is still waiting, the `search_context` response says so in `index_status` (`pending`: all waiting items, `stuck`: those that were refused five times or more), and `get_latest_handoff` has the same numbers in `embedding_status`.
 
 ## The Autonomous Pipeline Pattern
 
@@ -697,8 +697,9 @@ See `.env.example` for all configuration options.
 |---|---|---|
 | `EMBEDDING_URL` | `http://embeddings:80` | TEI server endpoint |
 | `EMBEDDING_MODEL` | `nomic-ai/nomic-embed-text-v2-moe` | Embedding model name |
-| `EMBEDDING_DIMENSIONS` | `768` | Embedding vector dimensions |
-| `EMBEDDING_TIMEOUT_MS` | `30000` | Abort budget per embedding call; on timeout an item being indexed stays queued, and a search returns an error |
+| `EMBEDDING_DIMENSIONS` | `768` | Embedding vector dimensions. Must match what the embedding server returns: with another value nothing is indexed |
+| `EMBEDDING_TIMEOUT_MS` | `30000` | Abort budget per embedding call; on timeout an item being indexed stays queued, and a search returns an error. A search waits 10 seconds at most |
+| `EMBEDDING_DRAIN_INTERVAL_MS` | `60000` | How often the server looks for queued items to index. `0` turns this off: queued items then wait for a search or the next start, and so does a handoff that could not be queued because the database was down (it is also tried again when it is due for compaction). Each check sends a query, so on a database that suspends when idle set a longer interval or `0` |
 | `RERANKER_URL` | — | Cross-encoder reranker endpoint (optional; leave unset to disable) |
 | `RERANKER_TIMEOUT_MS` | `3000` | Abort budget per `/rerank` call; on timeout the search falls back to RRF ordering |
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Model loaded by the reranker service (used by `docker-compose.embeddings.yml`) |

@@ -172,13 +172,13 @@ The import queues rows into `pending_embeddings` when either:
 
 When neither condition is true, no re-embed is queued.
 
-Once queued, the standard `drainPendingEmbeddings()` path — invoked by
-`search_context`, by `npm run reindex` (task, note and artifact rows only;
-handoff rows are left to the server), and by the server on startup — will
-re-embed each entry against the current model. Entries that failed before come
-after the ones that did not; otherwise the oldest go first. The server works
-through the whole queue, `npm run reindex` through one batch. If TEI is
-unavailable at import time, the queue simply waits. An entry deleted by hand
+Once queued, the server re-embeds each entry against the current model by
+itself: at startup, on a timer (every minute, `EMBEDDING_DRAIN_INTERVAL_MS`)
+and on `search_context`. Entries that failed before come after the ones that
+did not; otherwise the oldest go first. The server works through the whole
+queue; `npm run reindex` also drains one batch (task, note and artifact rows
+only; handoff rows are left to the server). If TEI is unavailable at import
+time, the queue simply waits. An entry deleted by hand
 comes back at the next server start as long as its item is not indexed. This is the same
 resilience path used everywhere else in the server, not a special case.
 
@@ -243,8 +243,9 @@ drill:
    - Start the server against the drill database and call
      `get_latest_handoff` — its `stored_at` should match the `stored_at`
      inside the newest file in `./drill/data-fresh/handoffs/`.
-   - Wait for the pending-embeddings queue to drain (or force a
-     `npm run reindex` from the checkout) and run an FTS query against `search_context` for a term
+   - Wait until the server has worked through the pending-embeddings queue (it
+     does this by itself, on a timer; `embedding_status.pending_count` in
+     `get_latest_handoff` shows what is left) and run an FTS query against `search_context` for a term
      you know is in a known-restored note or artifact.
 7. Tear down the drill environment.
 
@@ -258,7 +259,8 @@ The intended flow when you want to change the embedding model:
 3. `npm run import <tarball>` — every indexable row lands in
    `pending_embeddings` automatically because the manifest's model
    disagrees with the destination.
-4. Let the drain path re-embed at its own pace against the new TEI.
+4. Start the server. It re-embeds the queue by itself, on a timer, at its own
+   pace against the new TEI.
 
 You do not need to run `npm run reindex`. The pending queue is the
 reindex.

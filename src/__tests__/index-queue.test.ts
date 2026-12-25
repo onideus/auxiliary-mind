@@ -66,14 +66,20 @@ interface PendingRow {
   content_id: string;
   generation: string;
   retry_count: number;
+  item_failures: number;
   last_error: string | null;
 }
 
 let stub: EmbeddingStub;
 let db: typeof import("../db/client.js");
 let queue: typeof import("../embeddings/queue.js");
+let indexer: typeof import("../embeddings/indexer.js");
 let handoffTools: typeof import("../tools/handoff.js");
-let mutableConfig: { embeddingTimeoutMs: number; retentionCount: number };
+let mutableConfig: {
+  embeddingTimeoutMs: number;
+  embeddingDimensions: number;
+  retentionCount: number;
+};
 let client: Client;
 let app: Hono;
 
@@ -240,6 +246,7 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
 
     db = await import("../db/client.js");
     queue = await import("../embeddings/queue.js");
+    indexer = await import("../embeddings/indexer.js");
     handoffTools = await import("../tools/handoff.js");
     mutableConfig = (await import("../config.js")).config as typeof mutableConfig;
     await (await import("../db/migrate.js")).runMigrations();
@@ -811,11 +818,13 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
     });
 
     it("drainQueue ends when every row of a batch fails", async () => {
-      stub.answerAll({ status: 413 });
+      stub.answerFor("Refused", { status: 413 });
       for (let i = 0; i < 3; i++) await pushItem("note", `Refused ${i}`);
       const drain = await queue.drainQueue();
       expect(drain).toMatchObject({ processed: 0, errors: 3, remaining: 3 });
-      expect(stub.received).toHaveLength(3);
+      // Each item once, and one probe for all of them.
+      expect(stub.countReceived("Refused")).toBe(3);
+      expect(stub.received).toHaveLength(4);
     });
 
     it("drainQueue indexes more than two batches, and a second call joins the running one", async () => {
@@ -836,6 +845,386 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(later).not.toBe(first);
       await later;
     });
+  });
+
+  describe("failures, the limit and the pause", () => {
+    const pass = () => queue.drainPendingEmbeddings();
+    const setRow = (id: string, assignments: string) =>
+      db.query(`UPDATE pending_embeddings SET ${assignments} WHERE content_id = $1`, [id]);
+
+    /** Whether drainQueue() works on an item whose last attempt was `minutes` ago. */
+    async function takenAfter(id: string, minutes: number, assignments: string): Promise<boolean> {
+      await setRow(id, `${assignments}, last_attempt_at = now() - interval '${minutes} minutes'`);
+      const before = await pendingRow(id);
+      await queue.drainQueue();
+      return (await pendingRow(id))?.retry_count !== before!.retry_count;
+    }
+
+    it("a server that fails for every text is never held against the item", async () => {
+      const id = await pushItem("note", "Waiting");
+      stub.answerAll({ status: 424 });
+      for (let i = 0; i < 10; i++) await pass();
+      for (const answer of [{ status: 429 }, { status: 500 }, { vectorLength: 3 }]) {
+        stub.answerAll(answer);
+        await pass();
+      }
+      expect(await pendingRow(id)).toMatchObject({ item_failures: 0, retry_count: 13 });
+      expect((await pendingRow(id))?.last_error).toMatch(/\b3\b.*EMBEDDING_DIMENSIONS.*\b768\b/);
+
+      stub.answerAll("healthy");
+      await pass();
+      expect(await isIndexed(id, "Waiting")).toBe(true);
+    });
+
+    it("a refused item counts as its own failure when the server embeds other text", async () => {
+      stub.answerFor("Refused 424", { status: 424 });
+      stub.answerFor("Refused 413", { status: 413 });
+      const refused = [await pushItem("note", "Refused 424"), await pushItem("note", "Refused 413")];
+      const healthy = await pushItem("note", "Healthy");
+      await pass();
+      for (const id of refused) {
+        expect(await pendingRow(id)).toMatchObject({ item_failures: 1, retry_count: 1 });
+      }
+      expect(await isIndexed(healthy, "Healthy")).toBe(true);
+    });
+
+    it("a 404 is the server's failure, also for one item", async () => {
+      stub.answerFor("Refused", { status: 404 });
+      const id = await pushItem("note", "Refused");
+      await pass();
+      expect(await pendingRow(id)).toMatchObject({ item_failures: 0, retry_count: 1 });
+    });
+
+    it("a setting that disagrees with the index column is not held against the item", async () => {
+      const id = await pushItem("note", "Waiting");
+      stub.answerAll({ vectorLength: 3 });
+      mutableConfig.embeddingDimensions = 3;
+      try {
+        await pass();
+      } finally {
+        mutableConfig.embeddingDimensions = 768;
+      }
+      expect(await pendingRow(id)).toMatchObject({ item_failures: 0, retry_count: 1 });
+      expect((await pendingRow(id))?.last_error).toBe("expected 768 dimensions, not 3");
+    });
+
+    it("text that the database cannot store fails five times, then once a day", async () => {
+      const bad = await writeHandoffFile("h1.json", { a: "nul \0 inside" });
+      await queue.enqueueHandoffEmbedding(bad);
+      const healthy = await pushItem("note", "Healthy");
+      await pass();
+      expect(await isIndexed(healthy, "Healthy")).toBe(true);
+      expect(await pendingRow(bad)).toMatchObject({ item_failures: 1 });
+
+      for (let i = 0; i < 4; i++) await pass();
+      expect(await pendingRow(bad)).toMatchObject({ item_failures: queue.MAX_ITEM_FAILURES });
+      const status = async () => (await callTool("get_latest_handoff", {})).embedding_status;
+      expect(await status()).toMatchObject({ pending_count: 1, stuck_count: 1 });
+
+      expect(await takenAfter(bad, 23 * 60, "retry_count = 5")).toBe(false);
+      expect(await takenAfter(bad, 25 * 60, "retry_count = 5")).toBe(true);
+      expect(await pendingRow(bad)).toMatchObject({ item_failures: 6 });
+      expect(await status()).toMatchObject({ pending_count: 1, stuck_count: 1 });
+    });
+
+    it("a handoff file that does not parse counts as the item's own failure", async () => {
+      const name = await writeHandoffFile("broken.json", "{ not json");
+      await queue.enqueueHandoffEmbedding(name);
+      await pass();
+      expect(await pendingRow(name)).toMatchObject({ item_failures: 1 });
+    });
+
+    it("a stuck note is worked on again after it is saved", async () => {
+      const id = await pushItem("note", "Too long");
+      await setRow(id, "item_failures = 5, retry_count = 5, last_attempt_at = now()");
+      await queue.drainQueue();
+      expect(stub.received).toEqual([]);
+
+      await pushApplied({ entity_type: "note", entity_id: id, op: "update", payload: { title: "Shorter" } });
+      await indexNow();
+      expect(await isIndexed(id, "Shorter")).toBe(true);
+    });
+
+    it("an item that always gets a 500 does not hold up one that failed before", async () => {
+      stub.answerFor("Always failing", { status: 500 });
+      await pushItem("note", "Always failing");
+      const recovered = await pushItem("note", "Recovered");
+      await setRow(recovered, "item_failures = 1, retry_count = 1");
+      for (let i = 0; i < 3; i++) await pass();
+      expect(await isIndexed(recovered, "Recovered")).toBe(true);
+    });
+
+    it("drainQueue waits longer after each failure, up to an hour; the script's drain does not", async () => {
+      stub.answerAll({ status: 500 });
+      const id = await pushItem("note", "Failing");
+      expect(await takenAfter(id, 7, "retry_count = 3")).toBe(false);
+      expect(await takenAfter(id, 9, "retry_count = 3")).toBe(true);
+      expect(await takenAfter(id, 59, "retry_count = 50")).toBe(false);
+      expect(await takenAfter(id, 61, "retry_count = 50")).toBe(true);
+
+      // Failed before last_attempt_at was recorded.
+      await setRow(id, "retry_count = 3, last_attempt_at = NULL");
+      await queue.drainQueue();
+      expect(await pendingRow(id)).toMatchObject({ retry_count: 4 });
+
+      stub.answerAll("healthy");
+      const others = [await pushItem("note", "Long paused"), await pushItem("note", "Stuck")];
+      await setRow(others[0], "retry_count = 50, last_attempt_at = now()");
+      await setRow(others[1], "retry_count = 5, item_failures = 5, last_attempt_at = now()");
+      await pass();
+      expect(await queuedIds()).toEqual([]);
+    });
+
+    it("an item that always gets a 500 is tried three times in a row, and again after a save", async () => {
+      stub.answerAll({ status: 500 });
+      const id = await pushItem("note", "Failing");
+      for (let i = 0; i < 5; i++) await queue.drainQueue();
+      expect(stub.countReceived("Failing")).toBe(3);
+
+      await pushApplied({ entity_type: "note", entity_id: id, op: "update", payload: { title: "Failing again" } });
+      await queue.drainQueue();
+      expect(stub.countReceived("Failing again")).toBe(1);
+    });
+
+    it("queued handoffs do not fill the batch while their directory is missing", async () => {
+      await queue.enqueueHandoffEmbedding("h1.json");
+      const note = await pushItem("note", "Waiting");
+      await rm(HANDOFFS_DIR, { recursive: true });
+      const drain = await queue.drainPendingEmbeddings(1);
+      expect(drain).toMatchObject({ processed: 1, errors: 0, remaining: 1 });
+      expect(await isIndexed(note, "Waiting")).toBe(true);
+      expect(await pendingRow("h1.json")).toMatchObject({ retry_count: 0 });
+    });
+  });
+
+  describe("a round of queue work", () => {
+    /** Tick quickly while `body` runs. */
+    async function withTimer(body: () => Promise<void>): Promise<void> {
+      const timer = queue.startQueueTimer(20);
+      try {
+        await body();
+      } finally {
+        timer.stop();
+      }
+    }
+
+    it("does not contact the embedding server when no row is ready", async () => {
+      const id = await pushItem("note", "Paused");
+      await db.query("UPDATE pending_embeddings SET retry_count = 3, last_attempt_at = now()");
+      const fetched = vi.spyOn(globalThis, "fetch");
+      try {
+        await queue.workQueueOnce();
+        expect(fetched).not.toHaveBeenCalled();
+        await db.query("UPDATE pending_embeddings SET retry_count = 0");
+        await queue.workQueueOnce();
+        expect(await isIndexed(id, "Paused")).toBe(true);
+      } finally {
+        fetched.mockRestore();
+      }
+    });
+
+    it("is not started by the timer while the last one is still running", async () => {
+      await pushItem("note", "Slow");
+      stub.answerAll("hold");
+      const fetched = vi.spyOn(globalThis, "fetch");
+      try {
+        await withTimer(async () => {
+          await waitFor("the request", () => stub.countReceived("Slow") === 1);
+          const calls = fetched.mock.calls.length;
+          await settle();
+          expect(fetched.mock.calls.length).toBe(calls);
+          stub.release();
+          await waitFor("an empty queue", async () => (await queuedIds()).length === 0);
+
+          stub.answerAll("healthy");
+          const later = await pushItem("note", "Later");
+          await waitFor("the next item", () => isIndexed(later, "Later"));
+        });
+      } finally {
+        fetched.mockRestore();
+      }
+    });
+  });
+
+  describe("the bulk reindex", () => {
+    const setStuck = () =>
+      db.query("UPDATE pending_embeddings SET item_failures = 5, retry_count = 5, last_attempt_at = now()");
+    const BULK = {
+      task: () => indexer.indexAllTasks(),
+      note: () => indexer.indexAllNotes(),
+      artifact: () => indexer.indexAllArtifacts(),
+    };
+    const oneIndexed = { indexed: 1, queued: 0, failed: 0 };
+
+    for (const kind of TABLE_KINDS) {
+      it(`a ${kind} edited while it runs ends up with the new text`, async () => {
+        const id = await pushItem(kind, "Old wording");
+        await indexNow();
+        stub.answerFor("Old wording", "hold");
+        const bulk = BULK[kind]();
+        await waitFor("the request", () => stub.countReceived("Old wording") === 2);
+        await pushApplied({ entity_type: kind, entity_id: id, op: "update", payload: { title: "New wording" } });
+        await indexNow();
+
+        stub.release();
+        expect(await bulk).toEqual(oneIndexed);
+        await indexNow();
+        expect(await isIndexed(id, "New wording")).toBe(true);
+      });
+
+      it(`a ${kind} deleted while it runs has no index row`, async () => {
+        const id = await pushItem(kind, "Doomed");
+        stub.answerAll("hold");
+        const bulk = BULK[kind]();
+        await waitFor("the request", () => stub.countReceived("Doomed") === 1);
+        await pushApplied({ entity_type: kind, entity_id: id, op: "delete" });
+        stub.release();
+        expect(await bulk).toEqual(oneIndexed);
+        expect(await indexedText(id)).toBeUndefined();
+      });
+    }
+
+    it("clears stuck rows whose items it could index", async () => {
+      const note = await pushItem("note", "Accepted now");
+      const handoff = await writeHandoffFile("h1.json", handoffBody("Accepted now."));
+      await queue.enqueueHandoffEmbedding(handoff);
+      await setStuck();
+      expect(await BULK.note()).toEqual(oneIndexed);
+      expect(await indexer.indexAllHandoffs()).toEqual({ indexed: 1, skipped: 0, queued: 0, errors: 0 });
+      expect(await isIndexed(note, "Accepted now")).toBe(true);
+      expect(await isIndexed(handoff, "Accepted now.")).toBe(true);
+    });
+
+    it("keeps the row of a save that comes between the check and the delete", async () => {
+      const id = await pushItem("note", "Saved again");
+      await setStuck();
+      const original = db.pool.query.bind(db.pool) as (...args: unknown[]) => Promise<unknown>;
+      let replaced = 0;
+      const spy = vi.spyOn(db.pool, "query").mockImplementation((async (...args: unknown[]) => {
+        if (String(args[0]).startsWith("DELETE FROM pending_embeddings") && replaced++ === 0) {
+          // The worker indexed the item, and a new save queued it again.
+          await original("DELETE FROM pending_embeddings WHERE content_id = $1", [id]);
+          await original(queue.ENQUEUE, ["note", id]);
+        }
+        return original(...args);
+      }) as never);
+      try {
+        expect(await BULK.note()).toEqual(oneIndexed);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(replaced).toBe(1);
+      expect(await pendingRow(id)).toMatchObject({ generation: "1", item_failures: 0 });
+    });
+
+    it("leaves the queue row of an artifact that has lost its text to the worker", async () => {
+      const id = await pushItem("artifact", "Some text");
+      await indexNow();
+      await db.query("UPDATE artifacts SET title = '', artifact_type = ' ' WHERE id = $1", [id]);
+      await db.query(queue.ENQUEUE, ["artifact", id]);
+      await BULK.artifact();
+      await indexNow();
+      expect(await indexedText(id)).toBeUndefined();
+    });
+  });
+
+  describe("compacted handoffs", () => {
+    const NAME = "h1.json";
+    const ARCHIVED = join(HANDOFFS_DIR, "archive", NAME);
+    const SUMMARY = "Only the summary is left.";
+    const compactedFile = () =>
+      writeHandoffFile(NAME, {
+        active_context: { compacted_summary: SUMMARY },
+        stored_at: "2026-01-01T10:00:00.000Z",
+        _compacted: true,
+      });
+
+    /** Put a text into the index as the file's rows, without touching the file afterwards. */
+    async function indexAs(content: unknown): Promise<void> {
+      await writeHandoffFile(NAME, content);
+      await queue.enqueueHandoffEmbedding(NAME);
+      await indexNow();
+    }
+    const archive = async (content: unknown) => {
+      await mkdir(join(HANDOFFS_DIR, "archive"), { recursive: true });
+      await writeFile(ARCHIVED, typeof content === "string" ? content : JSON.stringify(content), "utf-8");
+    };
+    const indexRows = () =>
+      sql("SELECT content_id, content_text, metadata, updated_at FROM embeddings ORDER BY content_id");
+
+    /** Both ways to index a file. Each starts with the file queued. */
+    const ways = {
+      "the drain": async () => {
+        const { processed, errors } = await queue.drainPendingEmbeddings();
+        return { indexed: processed, skipped: 0, errors };
+      },
+      "indexAllHandoffs": async () => {
+        const { indexed, skipped, errors } = await indexer.indexAllHandoffs();
+        return { indexed, skipped, errors };
+      },
+    };
+
+    for (const [way, run] of Object.entries(ways)) {
+      it(`${way} indexes the archived original, also over the summary`, async () => {
+        for (const before of ["nothing", "the summary"]) {
+          await db.query("TRUNCATE embeddings");
+          await compactedFile();
+          if (before === "the summary") {
+            await rm(ARCHIVED, { force: true });
+            await indexAs(JSON.parse(await readFile(join(HANDOFFS_DIR, NAME), "utf-8")));
+            expect(await indexedText(NAME)).toContain(SUMMARY);
+          }
+          await archive(handoffBody("The original prose."));
+          await queue.enqueueHandoffEmbedding(NAME);
+
+          expect(await run(), before).toEqual({ indexed: 1, skipped: 0, errors: 0 });
+          expect(await isIndexed(NAME, "The original prose."), before).toBe(true);
+          expect(await indexedText(NAME)).not.toContain(SUMMARY);
+          expect((await indexRows())[0].metadata).toMatchObject({ source_file: NAME, chunk_index: 0 });
+        }
+      });
+
+      for (const [what, copy] of [
+        ["no copy", undefined],
+        ["a copy that does not parse", "{ not json"],
+        ["a copy that is compacted itself", { active_context: "Summary too.", _compacted: true }],
+      ] as const) {
+        it(`${way} keeps the rows of a file with ${what}`, async () => {
+          await indexAs(handoffBody("The original prose."));
+          await compactedFile();
+          if (copy !== undefined) await archive(copy);
+          await queue.enqueueHandoffEmbedding(NAME);
+          const before = await indexRows();
+
+          const kept = way === "the drain" ? { indexed: 1, skipped: 0 } : { indexed: 0, skipped: 1 };
+          expect(await run()).toEqual({ ...kept, errors: 0 });
+          expect(await indexRows()).toEqual(before);
+          expect(await queuedIds()).toEqual([]);
+        });
+      }
+
+      it(`${way} indexes the summary when there is neither a copy nor a row`, async () => {
+        await compactedFile();
+        await queue.enqueueHandoffEmbedding(NAME);
+        expect(await run()).toEqual({ indexed: 1, skipped: 0, errors: 0 });
+        expect(await isIndexed(NAME, SUMMARY)).toBe(true);
+      });
+
+      it(`${way} fails, and changes nothing, when the copy cannot be read`, async () => {
+        await indexAs(handoffBody("The original prose."));
+        await compactedFile();
+        await mkdir(ARCHIVED, { recursive: true });
+        await queue.enqueueHandoffEmbedding(NAME);
+        const before = await indexRows();
+
+        expect(await run()).toEqual({ indexed: 0, skipped: 0, errors: 1 });
+        expect(await indexRows()).toEqual(before);
+        expect(await pendingRow(NAME)).toMatchObject({
+          item_failures: 0,
+          retry_count: way === "the drain" ? 1 : 0,
+        });
+      });
+    }
   });
 
   describe("reconcile", () => {
@@ -861,6 +1250,25 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       for (const id of [task, artifact, handoff]) {
         expect(await indexedText(id)).toContain("Never indexed");
       }
+
+      await queue.reconcileIndexQueue();
+      expect(await queuedIds()).toEqual([]);
+    });
+
+    it("queues an item whose index row is older than the item, once", async () => {
+      const edited = await pushItem("note", "Old wording");
+      const superseded = await pushItem("note", "Old decision");
+      const untouched = await pushItem("note", "Untouched");
+      await indexNow();
+      // As an older version left it: changed, and nothing queued.
+      await db.query("UPDATE notes SET title = 'New wording' WHERE id = $1", [edited]);
+      await saved("supersede_note", { id: superseded, superseded_by: untouched });
+      expect(await queuedIds()).toEqual([]);
+
+      await queue.reconcileIndexQueue();
+      expect((await queuedIds()).sort()).toEqual([edited, superseded].sort());
+      await indexNow();
+      expect(await indexedText(edited)).toBe("New wording");
 
       await queue.reconcileIndexQueue();
       expect(await queuedIds()).toEqual([]);
@@ -909,6 +1317,115 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
     });
   });
 
+  describe("search_context and an index that is behind", () => {
+    const QUERY = "widget rollout";
+    /** The stub's vectors for QUERY and for this title are close to each other. */
+    const TITLE = "Findable A";
+
+    async function search(args: Record<string, unknown> = {}): Promise<{ response: any; ms: number }> {
+      const started = Date.now();
+      const response = await callTool("search_context", { query: QUERY, ...args });
+      expect(response.error, response.message).toBeUndefined();
+      return { response, ms: Date.now() - started };
+    }
+    const noResults = { content_types: ["artifact"] };
+    const makeStuck = (id: string) =>
+      db.query(
+        "UPDATE pending_embeddings SET item_failures = 5, retry_count = 5, last_attempt_at = now() WHERE content_id = $1",
+        [id]
+      );
+
+    it("says nothing when the queue is empty", async () => {
+      await pushItem("note", TITLE);
+      await indexNow();
+      for (const [args, total] of [[{}, 1], [noResults, 0]] as const) {
+        const { response } = await search(args);
+        expect(response.total).toBe(total);
+        expect(response).not.toHaveProperty("index_status");
+        expect(response).not.toHaveProperty("index_notice");
+      }
+    });
+
+    it("finds an item that was still queued when the search began", async () => {
+      const id = await pushItem("note", TITLE);
+      const { response } = await search();
+      expect(response.results.map((r: { content_id: string }) => r.content_id)).toEqual([id]);
+      expect(response).not.toHaveProperty("index_status");
+      expect(response).not.toHaveProperty("index_notice");
+    });
+
+    it("counts a stuck item without the notice, also when nothing is found", async () => {
+      await pushItem("note", TITLE);
+      await indexNow();
+      await makeStuck(await pushItem("note", "Stuck"));
+      for (const [args, total] of [[{}, 1], [noResults, 0]] as const) {
+        const { response } = await search(args);
+        expect(response.total).toBe(total);
+        expect(response.index_status).toEqual({ pending: 1, stuck: 1 });
+        expect(response).not.toHaveProperty("index_notice");
+      }
+    });
+
+    it("waits a moment for a slow item, then says that the index is behind", async () => {
+      await makeStuck(await pushItem("note", "Stuck"));
+      await pushItem("note", "Held");
+      stub.answerFor("Held", "hold");
+      const { response, ms } = await search();
+      expect(response.index_status).toEqual({ pending: 2, stuck: 1 });
+      expect(response.index_notice).toContain("not indexed yet");
+      expect(ms).toBeGreaterThanOrEqual(1_450);
+      expect(ms).toBeLessThan(5_000);
+    });
+
+    it("does not wait for a paused item, nor for a queue that is too long", async () => {
+      const paused = await pushItem("note", "Held");
+      await db.query("UPDATE pending_embeddings SET retry_count = 3, last_attempt_at = now()");
+      stub.answerFor("Held", "hold");
+      const first = await search();
+      expect(first.response.index_status).toEqual({ pending: 1, stuck: 0 });
+      expect(first.response.index_notice).toBeDefined();
+      expect(first.ms).toBeLessThan(1_400);
+      expect(stub.countReceived("Held")).toBe(0);
+
+      await db.query("DELETE FROM pending_embeddings WHERE content_id = $1", [paused]);
+      for (let i = 0; i < 21; i++) await pushItem("note", "Held");
+      const second = await search();
+      expect(second.response.index_status).toEqual({ pending: 21, stuck: 0 });
+      expect(second.ms).toBeLessThan(1_400);
+      // The work goes on after the answer.
+      await waitFor("the first request", () => stub.countReceived("Held") === 1);
+    });
+
+    it("answers as usual when the queue cannot be read", async () => {
+      await pushItem("note", TITLE);
+      await indexNow();
+      await withSql(
+        "ALTER TABLE pending_embeddings RENAME TO pending_embeddings_away",
+        "ALTER TABLE pending_embeddings_away RENAME TO pending_embeddings",
+        async () => {
+          const { response } = await search();
+          expect(response.total).toBe(1);
+          expect(response).not.toHaveProperty("index_status");
+          await writeHandoffFile("h1.json", handoffBody("Any."));
+          expect((await callTool("get_latest_handoff", {})).embedding_status).toMatchObject({
+            pending_count: null,
+            stuck_count: null,
+          });
+        }
+      );
+    });
+
+    it("gives up on its own question after ten seconds", async () => {
+      expect(mutableConfig.embeddingTimeoutMs).toBe(30_000);
+      stub.answerAll("hang");
+      const started = Date.now();
+      const result = await callTool("search_context", { query: QUERY });
+      expect(result).toMatchObject({ error: true, code: "SEARCH_ERROR" });
+      expect(Date.now() - started).toBeGreaterThan(9_000);
+      expect(Date.now() - started).toBeLessThan(15_000);
+    });
+  });
+
   it("search_context returns an error when the embedding server does not answer in time", async () => {
     const saved = mutableConfig.embeddingTimeoutMs;
     mutableConfig.embeddingTimeoutMs = 300;
@@ -931,7 +1448,12 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
     function startServer(env: Record<string, string> = {}): void {
       proc = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
         cwd: process.cwd(),
-        env: { ...process.env, MCP_PORT: String(SERVER_PORT), ...env },
+        env: {
+          ...process.env,
+          MCP_PORT: String(SERVER_PORT),
+          EMBEDDING_DRAIN_INTERVAL_MS: "0",
+          ...env,
+        },
         stdio: "ignore",
       });
     }
@@ -989,6 +1511,14 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       startServer();
       await waitFor("the note in the index", () => isIndexed(id, "saved before the crash"), 25_000);
       await waitFor("the missed task", () => isIndexed(missed, "Missed by an older version"));
+    }, 60_000);
+
+    it("works on a queued item that nothing announces, on a timer", async () => {
+      startServer({ EMBEDDING_DRAIN_INTERVAL_MS: "300" });
+      await listening();
+      const id = await insertRaw("note", "Saved behind the server's back");
+      await db.query("INSERT INTO pending_embeddings (content_type, content_id) VALUES ('note', $1)", [id]);
+      await waitFor("the note in the index", () => isIndexed(id, "behind the server's back"));
     }, 60_000);
 
     it("listens while items are queued and the embedding server hangs", async () => {

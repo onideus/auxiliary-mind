@@ -14,7 +14,7 @@ import { startMigrationRetry, type MigrationRetry } from "./db/migration-retry.j
 import { pool } from "./db/client.js";
 import { backfillHandoffChanges } from "./db/changes.js";
 import { isEmbeddingAvailable } from "./embeddings/client.js";
-import { reconcileIndexQueue, workQueueOnce } from "./embeddings/queue.js";
+import { reconcileIndexQueue, startQueueTimer, workQueueOnce } from "./embeddings/queue.js";
 import { writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -338,6 +338,7 @@ app.delete("/mcp", async (c) => {
 // Initialize and start
 let httpServer: ReturnType<typeof serve>;
 let migrationRetry: MigrationRetry | undefined;
+let queueTimer: ReturnType<typeof startQueueTimer> | undefined;
 
 async function main() {
   await ensureDataDir();
@@ -421,6 +422,9 @@ async function main() {
       console.log(
         `${config.serverName} MCP server running on http://localhost:${info.port}`
       );
+      if (config.embeddingDrainIntervalMs > 0) {
+        queueTimer = startQueueTimer(config.embeddingDrainIntervalMs);
+      }
     }
   );
 
@@ -433,6 +437,7 @@ async function main() {
 async function shutdown(signal: string) {
   console.log(`[shutdown] ${signal} received, draining...`);
   migrationRetry?.stop();
+  queueTimer?.stop();
   httpServer?.close();
   await pool.end();
   process.exit(0);

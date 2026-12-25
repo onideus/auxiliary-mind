@@ -5,6 +5,7 @@ import type { PoolClient } from "pg";
 import { config } from "../config.js";
 import { query } from "../db/client.js";
 import { withTransaction } from "../db/changes.js";
+import { ARCHIVE_DIRNAME } from "../storage/json-store.js";
 import { COMPACTED_FLAG } from "../tools/compaction.js";
 import { generateEmbedding, isEmbeddingAvailable } from "./client.js";
 import {
@@ -48,22 +49,63 @@ function messageOf(err: unknown): string {
 
 const handoffsDir = () => join(config.dataDir, "handoffs");
 
+// ── Failures ──────────────────────────────────────────────────
+
+/** What a worker was doing when an error came up. */
+type Stage = "embedding" | "database" | "file";
+
+/** Client errors that say nothing about the text: a wrong URL, key or model, or a busy server. */
+const SERVER_4XX = new Set([401, 403, 404, 408, 429]);
+
+/** SQLSTATE classes that are about the data: data exception, constraint violation, limit exceeded. */
+const DATA_SQLSTATE_CLASSES = new Set(["22", "23", "54"]);
+
 /**
- * Classify an embedding failure as TEI connectivity (transient) vs malformed-content (permanent).
- * Connectivity failures are worth queueing for later retry; malformed-content failures aren't.
- * Heuristic: TEI 4xx responses indicate bad request content; everything else (5xx, network error,
- * timeout, missing config) is treated as connectivity.
+ * Whether an error is about the item itself, so that the next item may well
+ * succeed. Everything else is a server failure, which would hit every item.
  */
-export function isTeiConnectivityError(err: unknown): boolean {
-  const msg = (err as Error | undefined)?.message ?? "";
-  if (/Embedding server error \(4\d\d\)/.test(msg)) return false;
-  return true;
+function isItemFailure(stage: Stage, err: unknown): boolean {
+  switch (stage) {
+    case "embedding": {
+      // The message of generateEmbedding(); the status is not available otherwise.
+      const status = Number(/^Embedding server error \((\d{3})\)/.exec(messageOf(err))?.[1]);
+      return status >= 400 && status < 500 && !SERVER_4XX.has(status);
+    }
+    case "database": {
+      // pgvector reports a wrong dimension in class 22 too, but there the
+      // setting and the column disagree, whatever the item.
+      if (/^expected \d+ dimensions, not \d+$/.test(messageOf(err))) return false;
+      const code = (err as { code?: unknown } | undefined)?.code;
+      return typeof code === "string" && DATA_SQLSTATE_CLASSES.has(code.slice(0, 2));
+    }
+    case "file":
+      return err instanceof SyntaxError;
+  }
 }
+
+/**
+ * An item with this many failures of its own is stuck: it stays queued, is
+ * counted and reported, and is tried once a day.
+ */
+export const MAX_ITEM_FAILURES = 5;
+
+/**
+ * The rows that the server works on by itself. A stuck row waits a day after
+ * its last attempt. Any row that has failed three times waits longer after each
+ * further failure, up to an hour. Rows that failed before last_attempt_at was
+ * recorded do not have one.
+ */
+const READY = `(
+  (item_failures < ${MAX_ITEM_FAILURES}
+    OR last_attempt_at IS NULL OR last_attempt_at <= now() - interval '24 hours')
+  AND (retry_count < 3 OR last_attempt_at IS NULL
+    OR last_attempt_at <= now() - make_interval(mins => LEAST(2 ^ LEAST(retry_count, 10), 60)::int))
+)`;
 
 // ── Queueing ──────────────────────────────────────────────────
 
 /** Queue an item, or mark its row as standing for a newer text. */
-const ENQUEUE = `
+export const ENQUEUE = `
   INSERT INTO pending_embeddings (content_type, content_id)
   VALUES ($1, $2)
   ON CONFLICT (content_type, content_id) DO UPDATE SET
@@ -134,8 +176,7 @@ async function retryUnqueuedHandoffs(): Promise<void> {
     // failure puts it back.
     if (!unqueuedHandoffs.delete(filename)) continue;
     // A refusal can also be a lost answer to an insert that did happen. Such a
-    // file may be indexed and compacted by now; indexing it again would store
-    // the summary over the original text.
+    // file may be indexed by now, and there is nothing left to do for it.
     if (await isHandoffIndexed(filename)) continue;
     // The database is still refusing: no point in waiting for it once per name.
     if (!(await enqueueHandoffEmbedding(filename))) return;
@@ -265,6 +306,26 @@ export async function getPendingEmbeddingsCount(): Promise<number | null> {
   }
 }
 
+export interface QueueCounts {
+  /** Every queued row. */
+  pending: number;
+  /** Those that have failed MAX_ITEM_FAILURES times or more through their own fault. */
+  stuck: number;
+  /** Those that the server would work on now. */
+  ready: number;
+}
+
+/** Throws when the queue cannot be read, also when migration 014 is missing. */
+export async function countQueue(): Promise<QueueCounts> {
+  const result = await query<{ pending: number; stuck: number; ready: number }>(
+    `SELECT count(*)::int AS pending,
+            count(*) FILTER (WHERE item_failures >= ${MAX_ITEM_FAILURES})::int AS stuck,
+            count(*) FILTER (WHERE ${READY})::int AS ready
+     FROM pending_embeddings`
+  );
+  return result.rows[0];
+}
+
 /**
  * Count queued rows other than handoffs. Used for `remaining` when a drain runs with
  * `skipHandoffs`. Unlike getPendingEmbeddingsCount, returns 0 if the table doesn't exist
@@ -288,10 +349,17 @@ async function getPendingNonHandoffCount(): Promise<number> {
 
 // ── Processing one item ───────────────────────────────────────
 
+/** The embedding of a text for the index. */
+const embedDocument = (text: string): Promise<number[]> =>
+  // Prepend nomic search_document prefix for indexing
+  generateEmbedding(`search_document: ${text}`);
+
 /** Embed one entry; resolves to the parameters of UPSERT_INDEX_ROW. */
 export async function embedEntry(contentType: string, entry: IndexEntry): Promise<unknown[]> {
-  // Prepend nomic search_document prefix for indexing
-  const embedding = await generateEmbedding(`search_document: ${entry.text}`);
+  return indexRowParams(contentType, entry, await embedDocument(entry.text));
+}
+
+function indexRowParams(contentType: string, entry: IndexEntry, embedding: number[]): unknown[] {
   return [
     contentType,
     entry.contentId,
@@ -309,6 +377,43 @@ export const UPSERT_INDEX_ROW = `
     embedding = EXCLUDED.embedding,
     metadata = EXCLUDED.metadata,
     updated_at = now()`;
+
+/** Like embedDocument(), but refuses a vector that does not fit the index. */
+async function embedChecked(text: string): Promise<number[]> {
+  const embedding: unknown = await embedDocument(text);
+  const length = Array.isArray(embedding)
+    ? embedding.filter((n) => typeof n === "number").length
+    : 0;
+  if (length !== config.embeddingDimensions) {
+    throw new Error(
+      `The embedding server returned a vector of ${length} numbers, but EMBEDDING_DIMENSIONS is ` +
+        `${config.embeddingDimensions}`
+    );
+  }
+  return embedding as number[];
+}
+
+/** What the items of one pass share. */
+interface Pass {
+  /** The embedding server has embedded the probe text. */
+  probed: boolean;
+}
+
+/**
+ * Whether the embedding server embeds a short fixed text. A misconfigured
+ * server can refuse everything with a 400, and that must not count against
+ * every item in the queue. One success is enough for a pass.
+ */
+async function embedsProbe(pass: Pass): Promise<boolean> {
+  if (pass.probed) return true;
+  try {
+    await embedChecked("index probe");
+    pass.probed = true;
+  } catch {
+    // The caller records the item's own error.
+  }
+  return pass.probed;
+}
 
 interface QueueRow {
   id: number;
@@ -333,17 +438,26 @@ const sameRow = (row: QueueRow): unknown[] => [
   row.generation,
 ];
 
+/** Parameters: id, content type, content id, generation. */
+export const DELETE_SAME_ROW = `DELETE FROM pending_embeddings WHERE ${SAME_ROW}`;
+
 type Outcome =
   | { kind: "indexed" }
   /** The row changed or went away while it was being worked on. */
   | { kind: "superseded" }
   /** Nothing to index any more; the queue row was deleted. */
   | { kind: "dropped" }
-  /** The row stays queued. */
-  | { kind: "failed"; error: unknown };
+  /** The row stays queued. A server failure would hit the next item too. */
+  | { kind: "failed"; error: unknown; blame: "item" | "server" };
 
 /** What to index for a queued item, or why there is nothing left to index. */
-type Source = { entries: IndexEntry[] } | { gone: string };
+type Source =
+  | {
+      entries: IndexEntry[];
+      /** Only the summary of a compacted handoff: never replaces index rows. */
+      summaryOnly?: boolean;
+    }
+  | { gone: string };
 
 const withText = (entry: IndexEntry): Source => ({ entries: entry.text.trim() ? [entry] : [] });
 const SOURCE_MISSING: Source = { gone: "source missing" };
@@ -384,10 +498,52 @@ async function loadSource(row: QueueRow): Promise<Source> {
   }
 }
 
-async function loadHandoff(filename: string): Promise<Source> {
-  let raw: string;
+export interface HandoffForIndex {
+  handoff: Record<string, unknown>;
+  /**
+   * The file is compacted and its original text is not on disk. What the index
+   * holds for it may be the only copy, so this must never replace index rows.
+   */
+  summaryOnly: boolean;
+}
+
+/**
+ * Read a handoff file for indexing: the file itself, or for a compacted one the
+ * original from the archive. The only place that decides which text of a
+ * handoff goes into the index. Throws when a file cannot be read or parsed.
+ */
+export async function loadHandoffForIndex(filename: string): Promise<HandoffForIndex> {
+  const handoff = JSON.parse(await readFile(join(handoffsDir(), filename), "utf-8")) as Record<
+    string,
+    unknown
+  >;
+  if (handoff?.[COMPACTED_FLAG] !== true) return { handoff, summaryOnly: false };
+
   try {
-    raw = await readFile(join(handoffsDir(), filename), "utf-8");
+    const original = JSON.parse(
+      await readFile(join(handoffsDir(), ARCHIVE_DIRNAME, filename), "utf-8")
+    ) as Record<string, unknown> | null;
+    if (original && typeof original === "object" && original[COMPACTED_FLAG] !== true) {
+      return { handoff: original, summaryOnly: false };
+    }
+  } catch (err) {
+    // No copy, or not a usable one. Any other error may be gone next time, and
+    // going on with the summary would then lose the original text.
+    if ((err as { code?: string }).code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
+  }
+  return { handoff, summaryOnly: true };
+}
+
+/** Finds a row when the index holds any text of the handoff file $1. */
+export const FIND_HANDOFF_ROWS = `
+  SELECT 1 FROM embeddings
+  WHERE content_type = 'handoff' AND split_part(content_id, '#', 1) = $1
+  LIMIT 1`;
+
+async function loadHandoff(filename: string): Promise<Source> {
+  let loaded: HandoffForIndex;
+  try {
+    loaded = await loadHandoffForIndex(filename);
   } catch (err) {
     // The file is gone only if the directory is there without it. A data
     // directory that is not mounted looks the same for a single file, and
@@ -397,7 +553,10 @@ async function loadHandoff(filename: string): Promise<Source> {
     }
     throw err;
   }
-  return { entries: handoffIndexEntries(filename, JSON.parse(raw) as Record<string, unknown>) };
+  return {
+    entries: handoffIndexEntries(filename, loaded.handoff),
+    summaryOnly: loaded.summaryOnly,
+  };
 }
 
 async function handoffsDirReadable(): Promise<boolean> {
@@ -415,8 +574,11 @@ async function handoffsDirReadable(): Promise<boolean> {
  * one transaction, provided the row is still the one that was read. Never
  * throws.
  */
-async function processItem(contentType: string, contentId: string): Promise<Outcome> {
+async function processItem(contentType: string, contentId: string, pass: Pass): Promise<Outcome> {
   let row: QueueRow | undefined;
+  // Where an error comes from decides what it means. Loading a handoff reads a
+  // file; everything else that is not embedding is SQL.
+  let stage: Stage = "database";
   try {
     // Read before the source is loaded. A save that commits after this read
     // raises the generation, so an older text can never pass for the newer one.
@@ -429,9 +591,11 @@ async function processItem(contentType: string, contentId: string): Promise<Outc
     row = queued.rows[0];
     if (!row) return { kind: "superseded" };
 
+    if (row.content_type === "handoff") stage = "file";
     const source = await loadSource(row);
+    stage = "database";
     if ("gone" in source) {
-      const deleted = await query(`DELETE FROM pending_embeddings WHERE ${SAME_ROW}`, sameRow(row));
+      const deleted = await query(DELETE_SAME_ROW, sameRow(row));
       if (deleted.rowCount === 0) return { kind: "superseded" };
       console.warn(
         `[index-queue] Dropped pending ${row.content_type} ${row.content_id} — ${source.gone}`
@@ -439,19 +603,27 @@ async function processItem(contentType: string, contentId: string): Promise<Outc
       return { kind: "dropped" };
     }
 
+    stage = "embedding";
     const indexRows: unknown[][] = [];
     for (const entry of source.entries) {
-      indexRows.push(await embedEntry(row.content_type, entry));
+      indexRows.push(indexRowParams(row.content_type, entry, await embedChecked(entry.text)));
     }
-    return { kind: (await storeIndexRows(row, indexRows)) ? "indexed" : "superseded" };
+    stage = "database";
+    return { kind: (await storeIndexRows(row, indexRows, source.summaryOnly)) ? "indexed" : "superseded" };
   } catch (error) {
-    if (row && !(await recordFailure(row, error))) return { kind: "superseded" };
-    return { kind: "failed", error };
+    const ofItem =
+      isItemFailure(stage, error) && (stage !== "embedding" || (await embedsProbe(pass)));
+    if (row && !(await recordFailure(row, error, ofItem))) return { kind: "superseded" };
+    return { kind: "failed", error, blame: ofItem ? "item" : "server" };
   }
 }
 
 /** Resolves to false, with nothing written, when the queue row is no longer the same. */
-async function storeIndexRows(row: QueueRow, indexRows: unknown[][]): Promise<boolean> {
+async function storeIndexRows(
+  row: QueueRow,
+  indexRows: unknown[][],
+  summaryOnly = false
+): Promise<boolean> {
   // Only `client` in here: query() would write outside the transaction and take
   // a second connection from a small pool.
   return withTransaction(async (client) => {
@@ -460,6 +632,13 @@ async function storeIndexRows(row: QueueRow, indexRows: unknown[][]): Promise<bo
       sameRow(row)
     );
     if (locked.rowCount === 0) return false;
+
+    // Looked up here and not before the lock, where a bulk reindex or another
+    // worker could still have stored the original text afterwards.
+    if (summaryOnly && (await client.query(FIND_HANDOFF_ROWS, [row.content_id])).rowCount !== 0) {
+      await client.query(DELETE_SAME_ROW, sameRow(row));
+      return true;
+    }
 
     if (row.content_type === "handoff") {
       // The new text may have fewer chunks than the old one.
@@ -475,20 +654,21 @@ async function storeIndexRows(row: QueueRow, indexRows: unknown[][]): Promise<bo
       ]);
     }
     for (const params of indexRows) await client.query(UPSERT_INDEX_ROW, params);
-    await client.query(`DELETE FROM pending_embeddings WHERE ${SAME_ROW}`, sameRow(row));
+    await client.query(DELETE_SAME_ROW, sameRow(row));
     return true;
   });
 }
 
 /** Resolves to false when the queue row is no longer the same. Never throws. */
-async function recordFailure(row: QueueRow, error: unknown): Promise<boolean> {
+async function recordFailure(row: QueueRow, error: unknown, ofItem: boolean): Promise<boolean> {
   try {
     const updated = await query(
       `UPDATE pending_embeddings
-       SET retry_count = retry_count + 1, last_error = $5
+       SET retry_count = retry_count + 1, last_error = $5,
+           item_failures = item_failures + $6, last_attempt_at = now()
        WHERE ${SAME_ROW}`,
       // Postgres refuses NUL in text, and the failure would go unrecorded.
-      [...sameRow(row), messageOf(error).replaceAll("\0", "").slice(0, 1000)]
+      [...sameRow(row), messageOf(error).replaceAll("\0", "").slice(0, 1000), ofItem ? 1 : 0]
     );
     return updated.rowCount !== 0;
   } catch {
@@ -516,7 +696,7 @@ export async function processQueued(
   contentType: QueuedContentType,
   contentId: string
 ): Promise<void> {
-  const outcome = await processItem(contentType, contentId);
+  const outcome = await processItem(contentType, contentId, { probed: false });
   if (outcome.kind !== "failed") return;
   if (isMissingColumn(outcome.error)) {
     logMissingColumnsOnce();
@@ -558,12 +738,32 @@ export interface DrainResult {
   select_error?: string;
 }
 
+let unreadableDirLogged = false;
+
+/** For a drain: false, and logged once, while queued handoffs cannot be read. */
+async function canReadHandoffs(): Promise<boolean> {
+  const readable = await handoffsDirReadable();
+  if (!readable && !unreadableDirLogged) {
+    console.warn(
+      `[index-queue] ${handoffsDir()} is not readable; queued handoffs wait until it is.`
+    );
+  }
+  unreadableDirLogged = !readable;
+  return readable;
+}
+
 /** One batch, plus whether another one is worth trying right away. */
 async function drainBatch(
   batchSize: number,
-  opts: DrainOptions
+  opts: DrainOptions & { onlyReady?: boolean }
 ): Promise<{ result: DrainResult; goOn: boolean }> {
   const skipHandoffs = opts.skipHandoffs === true;
+  // Left out in the select like skipped ones, so that they do not fill the batch.
+  const withHandoffs = !skipHandoffs && (await canReadHandoffs());
+  const conditions = [
+    ...(withHandoffs ? [] : ["content_type <> 'handoff'"]),
+    ...(opts.onlyReady ? [READY] : []),
+  ];
   const result: DrainResult = { processed: 0, remaining: 0, errors: 0, dropped: 0, failures: [] };
 
   let batch: Array<Pick<QueueRow, "content_type" | "content_id">>;
@@ -574,7 +774,7 @@ async function drainBatch(
     const selected = await query<QueueRow & Record<string, unknown>>(
       `SELECT id, generation, content_type, content_id
        FROM pending_embeddings
-       ${skipHandoffs ? "WHERE content_type <> 'handoff'" : ""}
+       ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
        ORDER BY retry_count ASC, created_at ASC, id ASC
        LIMIT $1`,
       [batchSize]
@@ -586,15 +786,11 @@ async function drainBatch(
     return { result: { ...result, select_error: messageOf(err) }, goOn: false };
   }
 
-  if (batch.length === 0) {
-    if (skipHandoffs) result.remaining = await getPendingNonHandoffCount();
-    return { result, goOn: false };
-  }
-
   let progress = false;
   let stopped = false;
+  const pass: Pass = { probed: false };
   for (const { content_type, content_id } of batch) {
-    const outcome = await processItem(content_type, content_id);
+    const outcome = await processItem(content_type, content_id, pass);
     if (outcome.kind !== "failed") {
       progress = true;
       if (outcome.kind === "indexed") result.processed++;
@@ -606,8 +802,8 @@ async function drainBatch(
     }
     result.errors++;
     result.failures.push({ content_type, content_id, error: messageOf(outcome.error) });
-    // If TEI connectivity failed, stop — no point hammering it this cycle.
-    if (isTeiConnectivityError(outcome.error)) {
+    // The next item would fail the same way — no point hammering a server this cycle.
+    if (outcome.blame === "server") {
       stopped = true;
       break;
     }
@@ -628,9 +824,10 @@ async function drainBatch(
 /**
  * Work on one batch of queued items: the ones that failed least often first,
  * oldest first among those. An indexed item leaves the queue. A failed one
- * stays, with retry_count and last_error updated; if the embedding server seems
- * to be down, the pass ends there. An item that was saved again or deleted
- * while it was being worked on is not counted.
+ * stays, with its counters and last_error updated; if the failure is not the
+ * item's own, the pass ends there. An item that was saved again or deleted
+ * while it was being worked on is not counted. This takes every queued item,
+ * also the ones that drainQueue() leaves out for now.
  */
 export async function drainPendingEmbeddings(
   batchSize = 20,
@@ -644,8 +841,8 @@ const DRAIN_BATCH_SIZE = 20;
 let runningDrain: Promise<DrainResult> | null = null;
 
 /**
- * Work on the queue until it is empty, a failure stops the pass, or a whole
- * batch fails. One at a time per process: a caller that comes while a drain is
+ * Work on the rows that are ready (see READY) until none is left, a failure
+ * stops the pass, or a whole batch fails. One at a time per process: a caller that comes while a drain is
  * running gets that drain's promise. Never throws. The counts are those of all
  * batches together.
  */
@@ -660,7 +857,7 @@ async function drainAllBatches(): Promise<DrainResult> {
   const total: DrainResult = { processed: 0, remaining: 0, errors: 0, dropped: 0, failures: [] };
   try {
     for (let goOn = true; goOn; ) {
-      const batch = await drainBatch(DRAIN_BATCH_SIZE, {});
+      const batch = await drainBatch(DRAIN_BATCH_SIZE, { onlyReady: true });
       total.processed += batch.result.processed;
       total.errors += batch.result.errors;
       total.dropped += batch.result.dropped;
@@ -684,15 +881,70 @@ async function drainAllBatches(): Promise<DrainResult> {
 /**
  * One round of queue work: queue the handoffs that the database refused
  * earlier, whatever the state of the embedding server, then drain the queue if
- * that server is available. Never throws.
+ * a row is ready and that server is available. Never throws.
  */
 export async function workQueueOnce(): Promise<void> {
   try {
     await retryUnqueuedHandoffs();
-    if (await isEmbeddingAvailable()) await drainQueue();
+    if ((await hasReadyRows()) && (await isEmbeddingAvailable())) await drainQueue();
   } catch (err) {
     console.warn(`[index-queue] Queue work failed: ${messageOf(err)}`);
   }
+}
+
+/** False also when the queue cannot be read: there is nothing to work on then. */
+async function hasReadyRows(): Promise<boolean> {
+  try {
+    return (await countQueue()).ready > 0;
+  } catch (err) {
+    // An outage is not logged: this runs every minute, and nothing is lost.
+    if (isMissingColumn(err)) logMissingColumnsOnce();
+    return false;
+  }
+}
+
+/** A search waits this long for queued items, and only for a queue it can finish. */
+const SEARCH_WAIT_MS = 1_500;
+const SEARCH_WAIT_MAX_READY = 20;
+
+/**
+ * For a search that is about to read the index: start a round of queue work if
+ * there is any to do, give a short queue a moment to finish, and resolve to
+ * what is still queued, or to null when that cannot be read. Never throws.
+ */
+export async function catchUpBeforeSearch(): Promise<QueueCounts | null> {
+  const count = () => countQueue().catch(() => null);
+  const before = await count();
+  if (!before?.ready && unqueuedHandoffs.size === 0) return before;
+
+  const work = workQueueOnce();
+  if (!before || before.ready > SEARCH_WAIT_MAX_READY) return before;
+  let timer: NodeJS.Timeout | undefined;
+  const timeUp = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, SEARCH_WAIT_MS);
+  });
+  await Promise.race([work, timeUp]);
+  clearTimeout(timer);
+  return count();
+}
+
+/**
+ * Do a round of queue work every `intervalMs`, so that a queued item does not
+ * wait for the next search or the next start. A tick is skipped while the last
+ * one is still running.
+ */
+export function startQueueTimer(intervalMs: number): { stop(): void } {
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    void workQueueOnce().finally(() => {
+      running = false;
+    });
+  }, intervalMs);
+  // Never the reason that the process stays alive.
+  timer.unref();
+  return { stop: () => clearInterval(timer) };
 }
 
 // ── Reconcile ─────────────────────────────────────────────────
@@ -717,8 +969,10 @@ const TABLE_TEXT = [
 
 /**
  * Queue what is neither indexed nor queued: items saved by a version that did
- * not queue every save, and handoffs saved while the database was down. Best
- * effort, never throws.
+ * not queue every save, and handoffs saved while the database was down. An item
+ * whose index row is older than the item counts as not indexed. That also finds
+ * items that changed without a change of text (status, scope), which are then
+ * embedded once more. Best effort, never throws.
  */
 export async function reconcileIndexQueue(): Promise<void> {
   const counts: string[] = [];
@@ -729,6 +983,7 @@ export async function reconcileIndexQueue(): Promise<void> {
          SELECT $1, t.id::text FROM ${table} t
          WHERE NOT EXISTS (
            SELECT 1 FROM embeddings e WHERE e.content_type = $1 AND e.content_id = t.id::text
+             AND e.updated_at >= t.updated_at
          )
          AND ${text} ~ '[^[:space:]]'
          ON CONFLICT (content_type, content_id) DO NOTHING`,
@@ -751,7 +1006,7 @@ export async function reconcileIndexQueue(): Promise<void> {
     console.warn(`[index-queue] Could not reconcile handoffs: ${messageOf(err)}`);
   }
   console.log(
-    `[index-queue] Queued items that were not in the index: ${counts.join(", ")}; ` +
+    `[index-queue] Queued items that were not in the index, or changed since: ${counts.join(", ")}; ` +
       `compacted handoffs not fully indexed, left alone: ${compacted}`
   );
 }
@@ -785,8 +1040,9 @@ async function reconcileHandoffs(): Promise<{ queued: number; compacted: number 
         string,
         unknown
       >;
-      // Indexing a compacted file would store its summary as if it were the
-      // original text.
+      // Left alone, as ever: without an archived original the index would only
+      // get the summary. An import does queue such files, and the worker then
+      // indexes the best text there is (loadHandoffForIndex).
       if (handoff[COMPACTED_FLAG] === true) compacted++;
       else if (extractHandoffText(handoff).trim()) toQueue.push(file);
     } catch (err) {
