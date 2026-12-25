@@ -879,6 +879,45 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(await isIndexed(id, "Waiting")).toBe(true);
     });
 
+    it("names an item once when it gives up on it", async () => {
+      stub.answerFor("Refused", { status: 413, body: "input is\ntoo long" });
+      const id = await pushItem("note", "Refused");
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const named = () => warn.mock.calls.map(String).filter((line) => line.includes(id));
+      try {
+        for (let i = 0; i < 4; i++) await pass();
+        expect(named()).toEqual([]);
+        for (let i = 0; i < 3; i++) await pass();
+        expect(named()).toHaveLength(1);
+        expect(named()[0]).toMatch(/Giving up on note .*\(413\): input is too long/);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("a server failure ends the round after one request, and the log says at which item and why", async () => {
+      stub.answerAll({ status: 500, body: "out of memory" });
+      const first = await pushItem("note", "First");
+      await pushItem("note", "Second");
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await queue.drainQueue();
+        expect(log.mock.calls.map(String).join()).toMatch(
+          new RegExp(`stopped at note ${first}: .*\\(500\\): out of memory`)
+        );
+      } finally {
+        log.mockRestore();
+      }
+      expect(stub.received).toHaveLength(1);
+    });
+
+    it("an outage uses up no attempts", async () => {
+      const id = await pushItem("note", "Waiting");
+      stub.answerAll("down");
+      await queue.workQueueOnce();
+      expect(await pendingRow(id)).toMatchObject({ retry_count: 0 });
+    });
+
     it("a refused item counts as its own failure when the server embeds other text", async () => {
       stub.answerFor("Refused 424", { status: 424 });
       stub.answerFor("Refused 413", { status: 413 });
@@ -891,11 +930,14 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(await isIndexed(healthy, "Healthy")).toBe(true);
     });
 
-    it("a 404 is the server's failure, also for one item", async () => {
-      stub.answerFor("Refused", { status: 404 });
+    it("401, 403, 404, 408 and 429 are the server's failure, also for one item", async () => {
       const id = await pushItem("note", "Refused");
-      await pass();
-      expect(await pendingRow(id)).toMatchObject({ item_failures: 0, retry_count: 1 });
+      for (const status of [401, 403, 404, 408, 429]) {
+        stub.answerFor("Refused", { status });
+        await pass();
+        expect((await pendingRow(id))?.item_failures, String(status)).toBe(0);
+      }
+      expect(await pendingRow(id)).toMatchObject({ retry_count: 5 });
     });
 
     it("a setting that disagrees with the index column is not held against the item", async () => {
@@ -969,6 +1011,9 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       await setRow(id, "retry_count = 3, last_attempt_at = NULL");
       await queue.drainQueue();
       expect(await pendingRow(id)).toMatchObject({ retry_count: 4 });
+      await setRow(id, "item_failures = 5, retry_count = 5, last_attempt_at = NULL");
+      await queue.drainQueue();
+      expect(await pendingRow(id)).toMatchObject({ retry_count: 6 });
 
       stub.answerAll("healthy");
       const others = [await pushItem("note", "Long paused"), await pushItem("note", "Stuck")];
@@ -1001,6 +1046,24 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
   });
 
   describe("a round of queue work", () => {
+    it("is quiet about waiting handoffs while the database is down", async () => {
+      const name = await writeHandoffFile("h1.json", handoffBody("Saved without a database."));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const down = vi.spyOn(db.pool, "query").mockRejectedValue(new Error("connect ECONNREFUSED") as never);
+      try {
+        await queue.enqueueHandoffEmbedding(name);
+        expect(warn).toHaveBeenCalledTimes(1);
+        await queue.workQueueOnce();
+        await queue.workQueueOnce();
+        expect(warn).toHaveBeenCalledTimes(1);
+      } finally {
+        down.mockRestore();
+        warn.mockRestore();
+      }
+      await queue.workQueueOnce();
+      expect(await isIndexed(name, "Saved without a database.")).toBe(true);
+    });
+
     /** Tick quickly while `body` runs. */
     async function withTimer(body: () => Promise<void>): Promise<void> {
       const timer = queue.startQueueTimer(20);

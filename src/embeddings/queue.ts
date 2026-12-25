@@ -47,6 +47,9 @@ function messageOf(err: unknown): string {
   return (err as Error | undefined)?.message ?? "unknown error";
 }
 
+/** An error message for a log line. */
+const inLog = (err: unknown): string => messageOf(err).replace(/\s+/g, " ").slice(0, 200);
+
 const handoffsDir = () => join(config.dataDir, "handoffs");
 
 // ── Failures ──────────────────────────────────────────────────
@@ -171,6 +174,14 @@ export async function enqueueHandoffEmbedding(filename: string): Promise<boolean
 }
 
 async function retryUnqueuedHandoffs(): Promise<void> {
+  if (unqueuedHandoffs.size === 0) return;
+  // Asked first, and quietly: without a database this runs every minute for
+  // good, and each name would log its failure again.
+  try {
+    await query("SELECT 1");
+  } catch {
+    return;
+  }
   for (const filename of [...unqueuedHandoffs]) {
     // Taken out first, so that two rounds at once do not both queue it. A
     // failure puts it back.
@@ -662,14 +673,21 @@ async function storeIndexRows(
 /** Resolves to false when the queue row is no longer the same. Never throws. */
 async function recordFailure(row: QueueRow, error: unknown, ofItem: boolean): Promise<boolean> {
   try {
-    const updated = await query(
+    const updated = await query<{ item_failures: number }>(
       `UPDATE pending_embeddings
        SET retry_count = retry_count + 1, last_error = $5,
            item_failures = item_failures + $6, last_attempt_at = now()
-       WHERE ${SAME_ROW}`,
+       WHERE ${SAME_ROW}
+       RETURNING item_failures`,
       // Postgres refuses NUL in text, and the failure would go unrecorded.
       [...sameRow(row), messageOf(error).replaceAll("\0", "").slice(0, 1000), ofItem ? 1 : 0]
     );
+    if (ofItem && updated.rows[0]?.item_failures === MAX_ITEM_FAILURES) {
+      console.warn(
+        `[index-queue] Giving up on ${row.content_type} ${row.content_id} after ` +
+          `${MAX_ITEM_FAILURES} failures; from now on it is tried once a day: ${inLog(error)}`
+      );
+    }
     return updated.rowCount !== 0;
   } catch {
     // Best effort: the row is still queued.
@@ -756,7 +774,7 @@ async function canReadHandoffs(): Promise<boolean> {
 async function drainBatch(
   batchSize: number,
   opts: DrainOptions & { onlyReady?: boolean }
-): Promise<{ result: DrainResult; goOn: boolean }> {
+): Promise<{ result: DrainResult; goOn: boolean; stoppedAt?: string }> {
   const skipHandoffs = opts.skipHandoffs === true;
   // Left out in the select like skipped ones, so that they do not fill the batch.
   const withHandoffs = !skipHandoffs && (await canReadHandoffs());
@@ -787,7 +805,7 @@ async function drainBatch(
   }
 
   let progress = false;
-  let stopped = false;
+  let stoppedAt: string | undefined;
   const pass: Pass = { probed: false };
   for (const { content_type, content_id } of batch) {
     const outcome = await processItem(content_type, content_id, pass);
@@ -804,7 +822,7 @@ async function drainBatch(
     result.failures.push({ content_type, content_id, error: messageOf(outcome.error) });
     // The next item would fail the same way — no point hammering a server this cycle.
     if (outcome.blame === "server") {
-      stopped = true;
+      stoppedAt = `${content_type} ${content_id}: ${inLog(outcome.error)}`;
       break;
     }
   }
@@ -818,7 +836,7 @@ async function drainBatch(
     }
     result.remaining = count ?? 0;
   }
-  return { result, goOn: progress && !stopped };
+  return { result, goOn: progress && stoppedAt === undefined, stoppedAt };
 }
 
 /**
@@ -855,6 +873,7 @@ export function drainQueue(): Promise<DrainResult> {
 
 async function drainAllBatches(): Promise<DrainResult> {
   const total: DrainResult = { processed: 0, remaining: 0, errors: 0, dropped: 0, failures: [] };
+  let stoppedAt: string | undefined;
   try {
     for (let goOn = true; goOn; ) {
       const batch = await drainBatch(DRAIN_BATCH_SIZE, { onlyReady: true });
@@ -865,11 +884,13 @@ async function drainAllBatches(): Promise<DrainResult> {
       total.remaining = batch.result.remaining;
       if (batch.result.select_error !== undefined) total.select_error = batch.result.select_error;
       goOn = batch.goOn;
+      stoppedAt = batch.stoppedAt;
     }
     if (total.processed > 0 || total.errors > 0) {
       console.log(
         `[index-queue] Drained pending embeddings: processed=${total.processed}, ` +
-          `remaining=${total.remaining}, errors=${total.errors}, dropped=${total.dropped}`
+          `remaining=${total.remaining}, errors=${total.errors}, dropped=${total.dropped}` +
+          (stoppedAt === undefined ? "" : `; stopped at ${stoppedAt}`)
       );
     }
   } catch (err) {
