@@ -60,6 +60,8 @@ describe("check-release-commit", () => {
     ["a docker pull with options", "docs/guide.md", `docker pull -q --platform linux/arm64 ${IMAGE}:latest`],
     ["a quoted name", "compose.yaml", `    image: "${IMAGE}:latest"`],
     ["a variable in a script", "install.sh", `IMAGE="${IMAGE}:latest"`],
+    ["a default in a script", "install.sh", `IMAGE="\${AM_IMAGE:-${IMAGE}:latest}"`],
+    ["a docker run", "docs/guide.md", `docker run --rm -p 3100:3100 ${IMAGE}:latest`],
   ])("refuses the wrong tag in %s and says where", (_, path, text) => {
     const { status, stdout } = check("1.0.0", {
       "CHANGELOG.md": CHANGELOG, "docker-compose.yml": COMPOSE("1"), [path]: `# line one\n${text}\n`,

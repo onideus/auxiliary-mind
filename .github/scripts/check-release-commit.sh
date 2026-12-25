@@ -27,11 +27,11 @@ fi
 
 needed="${VERSION%%.*}"
 if [ "$needed" = "0" ]; then needed=latest; fi
-# After "image:" in a compose file, "IMAGE=" in a script, or "docker pull". The
-# changelog and the upgrade page name old versions on purpose. git grep ends
-# with 1 when it finds nothing; anything above that is a fault.
-found=$(git grep -noIiE "(image[:=] *|docker pull +(-.* )?)[\"']?ghcr\.io/onideus/auxiliary-mind:[a-z0-9._-]+" "$FULL_SHA" \
-  -- . ':!CHANGELOG.md' ':!docs/upgrading-from-context-library.md') || [ $? -eq 1 ]
+# The published name with a tag, wherever it stands. The changelog and the
+# upgrade page name old versions on purpose, and the workflows make their own
+# tags. git grep ends with 1 when it finds nothing; above that is a fault.
+found=$(git grep -noIiE "ghcr\.io/onideus/auxiliary-mind:[a-z0-9_]+([.-]+[a-z0-9_]+)*" "$FULL_SHA" \
+  -- . ':!CHANGELOG.md' ':!docs/upgrading-from-context-library.md' ':!.github') || [ $? -eq 1 ]
 # <commit>:<path>:<line>:<match> becomes <path>:<line> (<tag>)
 places=$(sed -E 's/^[^:]+:([^:]+:[0-9]+):.*:([^:]+)$/\1 (\2)/' <<< "$found")
 wrong=$(grep -vF " (${needed})" <<< "$places" | paste -sd ',' - | sed 's/,/, /g') || true

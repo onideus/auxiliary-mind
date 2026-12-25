@@ -18,7 +18,7 @@
 // Env:
 //   OWNER, PACKAGE   the package, e.g. onideus and auxiliary-mind
 //   GITHUB_TOKEN     token that can read and delete the package's versions
-//   RETENTION_DAYS   default 90; less is refused on a dry run
+//   RETENTION_DAYS   default 90; less is refused unless it is a dry run
 //   DRY_RUN          only the exact word "false" deletes; anything else, or
 //                    nothing, lists what would be deleted
 //   GITHUB_API_URL, REGISTRY_URL   default to GitHub and ghcr.io
