@@ -99,15 +99,20 @@ async function indexHandoffRaw(
   const entries = handoffIndexEntries(filename, handoff);
   if (entries.length === 0) return;
 
-  // Delete any existing embeddings for this handoff (old single-row or old chunks)
+  // Everything is embedded before the first row is touched: a chunk that is
+  // refused must leave the rows as they are. For a compacted handoff nothing
+  // else would bring them back.
+  const rows: unknown[][] = [];
+  for (const entry of entries) rows.push(await embedEntry("handoff", entry));
+  for (const row of rows) await query(UPSERT_INDEX_ROW, row);
+  // Last, so that a crash in between leaves too many rows and never too few:
+  // the chunks that the old text had and this one does not, or its single row.
   await query(
-    `DELETE FROM embeddings WHERE content_type = 'handoff' AND (content_id = $1 OR content_id LIKE $2)`,
-    [filename, `${filename}#%`]
+    `DELETE FROM embeddings
+     WHERE content_type = 'handoff' AND split_part(content_id, '#', 1) = $1
+       AND content_id <> ALL($2::text[])`,
+    [filename, entries.map((e) => e.contentId)]
   );
-
-  for (const { contentId, text, metadata } of entries) {
-    await indexContent("handoff", contentId, text, metadata);
-  }
 }
 
 /** Index a handoff file with chunking. On TEI connectivity failure, queues for later drain. */
@@ -272,7 +277,12 @@ export async function indexAllHandoffs(): Promise<{
       }
       const text = extractHandoffText(handoff);
       const chunkCount = chunkText(text).length;
-      const outcome = await indexHandoff(file, handoff);
+      const outcome = await indexHandoff(file, handoff).catch(async (err) => {
+        // Refused. The index keeps what it had, so queue the file: the server
+        // goes on trying, and reports it.
+        await enqueuePending("handoff", file);
+        throw err;
+      });
       if (outcome === "indexed") {
         // Without text nothing was written, and the worker has to look at the row.
         if (queueRow && chunkCount > 0) {

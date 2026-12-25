@@ -756,13 +756,16 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       };
       const compactedInPart = { ...handoff, _compacted: true };
       const { indexHandoff } = await import("../embeddings/indexer.js");
-      stub.answerFor("gamma", { status: 413 });
       for (const [name, body] of [["h1.json", handoff], ["h2.json", compactedInPart]] as const) {
         await writeHandoffFile(name, body);
-        await expect(indexHandoff(name, body)).rejects.toThrow("413");
+        await indexHandoff(name, body);
+        // An older version stopped in the middle.
+        await db.query(
+          "DELETE FROM embeddings WHERE split_part(content_id, '#', 1) = $1 AND content_text LIKE '%gamma%'",
+          [name]
+        );
         expect(await indexedText(name)).toContain("alpha");
       }
-      stub.answerFor("gamma", "healthy");
 
       await handoffTools.compactPreviousHandoff("h1.json");
       expect(await isCompacted("h1.json")).toBe(false);
@@ -1163,6 +1166,43 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
         return { indexed, skipped, errors };
       },
     };
+
+    for (const answer of [{ status: 413 }, { status: 500 }]) {
+      it(`a reindex with a chunk that gets a ${answer.status} keeps all rows and queues the file`, async () => {
+        const original = {
+          ...handoffBody("x"),
+          active_context: { a: "alpha ".repeat(500), b: "beta ".repeat(500), c: "gamma ".repeat(500) },
+        };
+        await indexAs(original);
+        await compactedFile();
+        await archive(original);
+        const before = await indexRows();
+        expect(before.length).toBeGreaterThan(2);
+
+        stub.answerFor("gamma", answer);
+        const { indexed, queued, errors } = await indexer.indexAllHandoffs();
+        expect({ indexed, unfinished: queued + errors }).toEqual({ indexed: 0, unfinished: 1 });
+        expect(await indexRows()).toEqual(before);
+        expect(await queuedIds()).toEqual([NAME]);
+      });
+    }
+
+    it("a reindex removes the chunks that a shorter text no longer has", async () => {
+      await indexAs({ a: "alpha ".repeat(500), b: "beta ".repeat(500) });
+      await writeHandoffFile(NAME, { a: "short" });
+      expect(await indexer.indexAllHandoffs()).toMatchObject({ indexed: 1 });
+      expect(await indexRows()).toHaveLength(1);
+      expect(await indexedText(NAME)).toBe("a: short");
+    });
+
+    it("a reindex leaves the queue row of a handoff without text to the worker", async () => {
+      await indexAs(handoffBody("Some text."));
+      await writeHandoffFile(NAME, {});
+      await queue.enqueueHandoffEmbedding(NAME);
+      await indexer.indexAllHandoffs();
+      await indexNow();
+      expect(await indexedText(NAME)).toBeUndefined();
+    });
 
     for (const [way, run] of Object.entries(ways)) {
       it(`${way} indexes the archived original, also over the summary`, async () => {
