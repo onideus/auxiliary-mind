@@ -39,7 +39,7 @@ This is not a corporate compliance checkbox — it is an architectural constrain
 
 **Auth:** The server itself is unauthenticated. Auth is delegated externally to [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) which handles OAuth 2.1 with manual client registration (not DCR — Dynamic Client Registration was evaluated and rejected). The server trusts its network boundary. Never expose the MCP port directly to the internet — use a Cloudflare Tunnel or similar reverse proxy with mcp-auth-proxy in front.
 
-**Graceful degradation:** Each tier degrades independently. If Postgres is down, handoffs still work (file-based), and what the database would have supplied is reported as unknown, never as zero: `task_summary`, `artifact_summary`, `embedding_status.pending_count` and `embedding_status.stuck_count` are `null` and `task_summary_available` is `false`. If the embedding server is unreachable, task search falls back to FTS. Migrations are try/catch at startup — failure logs a warning and continues in Tier 1 mode.
+**Graceful degradation:** Each tier degrades independently. If Postgres is down, handoffs still work (file-based), and what the database would have supplied is reported as unknown, never as zero: `task_summary`, `artifact_summary`, `embedding_status.pending_count` and `embedding_status.stuck_count` are `null` and `task_summary_available` is `false`. If the embedding server is unreachable, task search falls back to FTS. Migrations are try/catch at startup — a failure is logged with its real reason (`describeStartupProblem` in `src/db/status.ts`) and the server continues in Tier 1 mode. One database problem does stop the server: a database with a migration that this build does not know (`DatabaseNewerError`), because this version's writes would not fit it and even a handoff writes to the change log. The server then exits with code 1, also when it finds out only on a later attempt. A lost connection never ends the process: `src/db/client.ts` listens for `error` on the pool and on every client.
 
 ## Content Layers
 
@@ -168,8 +168,13 @@ src/
       sampling.ts          # MCP sampling provider (in-request only, no background jobs)
   db/
     client.ts              # pg.Pool singleton
-    migrate.ts             # Sequential SQL migration runner
-    migration-retry.ts     # Retries failed startup migrations: 1, 2, 4, 8, then every 15 minutes
+    error-text.ts          # errorText: the message of an error, or its code when that is empty
+    migrate.ts             # Sequential SQL migration runner; refuses a database from a newer version;
+                           #   listMigrationFiles and the runner's three error classes
+    migration-retry.ts     # Retries failed startup migrations: 1, 2, 4, 8, then every 15 minutes;
+                           #   stops at a final error
+    status.ts              # Startup log lines, the newer-database message, and getDatabaseState
+                           #   for /health/ready
     seed.ts                # Dev seed script
     seed-entities.ts       # Entity seed loader from deployment-local JSON
     migrations/
@@ -208,6 +213,7 @@ src/
                            #   process, no Postgres)
       embedding-stub.ts    # EmbeddingStub: local embedding server whose answer is set per text
       break-mcp-server.mjs # Preload that makes building the per-request server throw (log test)
+      lose-connection-in-transaction.ts  # Child process of startup.test.ts
     server.test.ts         # Integration: server spawn + HTTP
     mcp-protocol.test.ts   # In-process: SDK clients of both protocol generations against
                            #   createMcpHttpHandler(), refused requests, stream endings
@@ -255,7 +261,12 @@ src/
                            #   failures and pauses, drain, timer, search while the index is
                            #   behind, bulk reindex, compacted handoffs, reconcile, a killed server
                            #   (Postgres-gated, port 3187)
-    migration-retry.test.ts  # Unit: waits between migration retries, stop (fake timers)
+    migration-retry.test.ts  # Unit: waits between migration retries, stop, final errors (fake timers)
+    database-status.test.ts  # Unit: startup log lines, newer-database message, ready-check states
+                           #   (mocked client)
+    startup.test.ts        # Integration: newer database at startup and on a later attempt, ready
+                           #   check, lost connections (Postgres-gated, port 3186); a build without
+                           #   migration files and a server with no database configured (ungated)
     rerank.test.ts         # Unit: reranker integration
     validation.test.ts     # Unit: input validation
     sync.test.ts           # Integration: change-log atomicity, cursor idempotency,
@@ -324,7 +335,7 @@ The `scripts/` directory contains tooling for one-off operations, data migration
 
 **PostgreSQL 16 + pgvector.** Custom Dockerfile is just `FROM pgvector/pgvector:pg16`.
 
-Migrations live in `src/db/migrations/` as numbered `.sql` files. The runner (`src/db/migrate.ts`) creates a `_migrations` tracking table and applies files sequentially. The `npm run build` step replaces `dist/db/migrations/` with a fresh copy of the migration SQL files, since `tsc` doesn't copy non-TS files. When the startup migrations fail, the server keeps serving and retries them (`src/db/migration-retry.ts`), so code must cope with a database that is one migration behind.
+Migrations live in `src/db/migrations/` as numbered `.sql` files. The runner (`src/db/migrate.ts`) creates a `_migrations` tracking table, compares its names with the files this build ships, and applies the missing files sequentially. A recorded name that the build does not ship means that a newer version has used the database: the runner throws `DatabaseNewerError` before it applies anything. The `npm run build` step replaces `dist/db/migrations/` with a fresh copy of the migration SQL files, since `tsc` doesn't copy non-TS files. When the startup migrations fail for another reason, the server keeps serving and retries them (`src/db/migration-retry.ts`), except on a build without migration files, where another attempt cannot help. So code must cope with a database that is one migration behind.
 
 **Tables:**
 - `tasks` — UUID PK, title, context, status (enum), scope (enum), priority (enum), tags (text[]), blocked_reason, scheduled/due dates, timestamps. FTS index on title+context. Auto-updated `updated_at` trigger.
@@ -504,7 +515,7 @@ Server starts on `http://localhost:3100`. MCP endpoint at `/mcp`. Health at `/he
 }
 ```
 
-Readiness at `/health/ready` — verifies the data directory is writable by round-tripping a temp file. Returns `{status: "ok", writable: true, uptime}` with HTTP 200, or `{status: "degraded", writable: false, uptime}` with HTTP 503.
+Readiness at `/health/ready` — verifies the data directory is writable by round-tripping a temp file, and asks the database for its state with one query at the time of the request (`getDatabaseState`; overlapping requests share the query, a settled answer is not cached). Returns `{status, writable, database, uptime}`. `database` is one word: `ok`, `not_configured` (HTTP 200 for both), `unavailable`, `migrations_pending` or `newer_than_server` (HTTP 503). `status` is `"ok"` with 200 and `"degraded"` with 503; `writable: false` also gives 503. The route has no sign-in, so never add a host, an error text or a file name to it.
 
 For contribution guidelines (PR process, branch naming, review expectations), see `CONTRIBUTING.md` in the repo root.
 
@@ -529,7 +540,7 @@ from inside. See [`.devcontainer/BLAST-SETUP.md`](.devcontainer/BLAST-SETUP.md).
 
 4. **Don't hardcode URLs.** All external endpoints come from env vars via `config.ts`. No inline URLs to databases, embedding servers, or auth providers.
 
-5. **Don't skip graceful degradation.** Every external dependency (Postgres, TEI) must be wrapped in try/catch with meaningful fallback behavior. A save writes its index queue row in its own transaction and never waits for the embedding server. Migration failure at startup logs, continues, and is retried in the background.
+5. **Don't skip graceful degradation.** Every external dependency (Postgres, TEI) must be wrapped in try/catch with meaningful fallback behavior. A save writes its index queue row in its own transaction and never waits for the embedding server. Migration failure at startup logs, continues, and is retried in the background. A database from a newer version is the one database problem that stops startup; there is no setting that skips the check.
 
 6. **Don't block tool responses on background work.** Queue the item for indexing inside the save's transaction (`enqueueEmbeddingInTx`), then call `processQueued(...)` after the commit without awaiting it; it never rejects. The tool response must not wait for the embedding server.
 
@@ -537,7 +548,7 @@ from inside. See [`.devcontainer/BLAST-SETUP.md`](.devcontainer/BLAST-SETUP.md).
 
 8. **Don't use `z.any()` in new code.** Existing uses are flagged for migration to `z.unknown()` in the roadmap. Use `z.unknown()` or specific types for new schemas.
 
-9. **Don't modify the migration runner to skip or reorder migrations.** Migrations are sequential and tracked in `_migrations`. Add new migrations as the next numbered file. **Count what exists in `src/db/migrations/` first** — don't assume the number from CLAUDE.md is current. A migration-number collision aborts every subsequent migration.
+9. **Don't modify the migration runner to skip or reorder migrations.** Migrations are sequential and tracked in `_migrations`. Add new migrations as the next numbered file. **Count what exists in `src/db/migrations/` first** — don't assume the number from CLAUDE.md is current. A migration-number collision aborts every subsequent migration. **Never rename or delete a released migration file:** every database that has it recorded would then look newer than the server, and be refused. The same happens to a development database that was used by a branch with a later migration: drop that database, or delete that file's row from `_migrations` if the migration changed nothing this branch reads.
 
     **Never make sync decisions from `changed_at` timestamps.** The change log's BIGSERIAL `seq` is the only authoritative cursor; timestamps exist for humans reading the log. Clock skew, NTP corrections, and multi-writer races make timestamps unsafe. The push handler must reject stale ops INDIVIDUALLY — batch-fail is a protocol violation.
 
