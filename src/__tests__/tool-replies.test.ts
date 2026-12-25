@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import type { Tool } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -492,6 +493,35 @@ describe("a loaded handoff sent back whole", () => {
   });
 });
 
+describe("a handoff file that is not valid JSON", () => {
+  it.each([
+    ["get_latest_handoff", {}],
+    ["update_handoff", { tone_notes: "x" }],
+  ])("%s names the file and quotes nothing from it, in the reply and in the log", async (tool, args) => {
+    const mutableConfig = config as { dataDir: string };
+    const savedDataDir = config.dataDir;
+    mutableConfig.dataDir = await mkdtemp(join(tmpdir(), "corrupt-handoff-"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const filename = "2026-01-01T00-00-00-000Z-aaaaaaaa.json";
+      await mkdir(join(config.dataDir, "handoffs"));
+      await writeFile(join(config.dataDir, "handoffs", filename), '{"tone_notes": SECRET}');
+      const reply = await call(tool, args);
+      expect(reply.body).toEqual({
+        error: true,
+        code: "INTERNAL_ERROR",
+        message: `${filename} is not valid JSON`,
+      });
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(inspect(log.mock.calls, { depth: null })).not.toContain("SECRET");
+    } finally {
+      log.mockRestore();
+      await rm(config.dataDir, { recursive: true, force: true });
+      mutableConfig.dataDir = savedDataDir;
+    }
+  });
+});
+
 describe("search_context", () => {
   const ENTITIES = [
     { canonical_name: "Acme Corp", scope: "work", aliases: [], constraints: [] },
@@ -546,5 +576,12 @@ describe("search_context", () => {
     expect(offline.isError).toBe(true);
     expect(offline.body.code).toBe("EMBEDDING_UNAVAILABLE");
     expect(offline.body).not.toHaveProperty("found");
+  });
+
+  it("gives the error's code when a failed search has no message", async () => {
+    availableMock.mockResolvedValue(true);
+    queryMock.mockRejectedValue(Object.assign(new Error(""), { code: "ECONNREFUSED" }));
+    const { body } = await call("search_context", { query: "x" });
+    expect(body).toEqual({ error: true, code: "SEARCH_ERROR", message: "Search failed: ECONNREFUSED" });
   });
 });

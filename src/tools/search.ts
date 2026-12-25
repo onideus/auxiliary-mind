@@ -5,6 +5,7 @@ import { registerTool } from "./tool-aliases.js";
 import { errorResponse, jsonResponse } from "./respond.js";
 import { config } from "../config.js";
 import { pool, query } from "../db/client.js";
+import { errorText } from "../db/error-text.js";
 import { generateEmbedding, isEmbeddingAvailable, rerankResults } from "../embeddings/client.js";
 import { catchUpBeforeSearch, getIndexError, type QueueCounts } from "../embeddings/queue.js";
 import { lookupEntities, computeEnvelope, emptyEnvelope, generateBoundaryNotice } from "./entities.js";
@@ -840,7 +841,7 @@ export function registerSearchTools(mcpServer: McpServer): void {
 
         return jsonResponse(responseData);
       } catch (err) {
-        return errorResponse(`Search failed: ${(err as Error).message}`, "SEARCH_ERROR");
+        return errorResponse(`Search failed: ${errorText(err)}`, "SEARCH_ERROR");
       }
     }
   );
