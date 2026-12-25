@@ -76,6 +76,13 @@ describe("startup log lines", () => {
     });
   });
 
+  it.each(["08006", "28P01", "3D000", "53300", "57P03"])(
+    "counts a refused connection (%s) as no database when none is configured",
+    (code) => {
+      expect(describeStartupProblem(withCode("refused", code), false).level).toBe("info");
+    }
+  );
+
   it("does not say that nothing is configured when a database on the default address answered", () => {
     const problem = describeStartupProblem(withCode("permission denied for schema public", "42501"), false);
     expect(problem.level).toBe("warn");

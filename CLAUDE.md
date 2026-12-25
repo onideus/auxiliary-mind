@@ -264,8 +264,8 @@ src/
     migration-retry.test.ts  # Unit: waits between migration retries, stop, final errors (fake timers)
     database-status.test.ts  # Unit: startup log lines, newer-database message, ready-check states
                            #   (mocked client)
-    startup.test.ts        # Integration: newer database at startup and on a later attempt, ready
-                           #   check, lost connections (Postgres-gated, port 3186); a build without
+    startup.test.ts        # Integration: newer database at startup and on a later attempt, a failed
+                           #   migration, ready check, lost connections (Postgres-gated, port 3186); a build without
                            #   migration files and a server with no database configured (ungated)
     rerank.test.ts         # Unit: reranker integration
     validation.test.ts     # Unit: input validation

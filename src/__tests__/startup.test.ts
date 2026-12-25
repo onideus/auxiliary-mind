@@ -189,6 +189,33 @@ describe.skipIf(!pgAvailable)("a running server and its database", { timeout: 60
     await expectReady(200, "ok", "ok");
   });
 
+  it("is not ready when the data folder is gone", async () => {
+    const dataDir = join(TEST_DIR, "data");
+    await rm(dataDir, { recursive: true });
+    try {
+      expect(await ready()).toMatchObject({
+        http: 503,
+        body: { status: "degraded", writable: false, database: "ok" },
+      });
+    } finally {
+      await mkdir(dataDir, { recursive: true });
+    }
+  });
+
+  it("answers the ready check while the database keeps it waiting", async () => {
+    const lock = new pg.Client({ ...PG_CONNECTION, database: PG_DATABASE });
+    await lock.connect();
+    try {
+      await lock.query("BEGIN; LOCK TABLE _migrations");
+      // The limit is 2 seconds; without one there is no answer at all.
+      const res = await fetch(`${BASE_URL}/health/ready`, { signal: AbortSignal.timeout(15_000) });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ database: "unavailable" });
+    } finally {
+      await lock.end();
+    }
+  });
+
   it("survives the loss of its pooled connections, with one warning for each", async () => {
     const warnings = () => server.output().match(/\[db\] Lost a database connection: /g)?.length ?? 0;
     // Several at once, so that the pool holds more than one connection.
@@ -243,6 +270,30 @@ describe.skipIf(!pgAvailable)("a connection lost inside a transaction", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ transaction: "rejected", answer: 42 });
   }, 45_000);
+});
+
+describe.skipIf(!pgAvailable)("a migration that fails", { timeout: 60_000 }, () => {
+  afterEach(() => stopServer(started.at(-1)?.proc));
+
+  it("is named, is not recorded, and is applied by a later attempt", async () => {
+    await recreateDatabase(PG_DATABASE_LATE);
+    // 003_entities.sql creates an index of this name.
+    await sql(PG_DATABASE_LATE, "CREATE TABLE in_the_way (scope TEXT)");
+    await sql(PG_DATABASE_LATE, "CREATE INDEX idx_entities_scope ON in_the_way (scope)");
+    const server = start({ ...PG_ENV, PGDATABASE: PG_DATABASE_LATE, ...WITH_PRELOAD });
+    await until("the server", isListening);
+
+    expect(server.output()).toContain("[startup] Migration 003_entities.sql failed: ");
+    const names = await sql<{ filename: string }>(PG_DATABASE_LATE, "SELECT filename FROM _migrations ORDER BY 1");
+    expect(names.map((r) => r.filename)).toEqual(SHIPPED.slice(0, 2));
+    expect(await ready()).toMatchObject({ http: 503, body: { database: "migrations_pending" } });
+    expect(server.output()).not.toContain("[index-queue] Queued items");
+
+    await sql(PG_DATABASE_LATE, "DROP TABLE in_the_way");
+    await until("the migrations", () => server.output().includes("[startup] Database ready ("));
+    await until("the index queue check", () => server.output().includes("[index-queue] Queued items"));
+    expect(await ready()).toMatchObject({ http: 200, body: { database: "ok" } });
+  });
 });
 
 describe.skipIf(!pgAvailable)("a database from a newer version", { timeout: 60_000 }, () => {
