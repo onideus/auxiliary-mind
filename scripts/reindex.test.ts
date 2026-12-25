@@ -23,6 +23,7 @@ type Counts = { indexed: number; queued: number; failed: number };
 function fakeDeps(
   opts: {
     embeddingUp?: boolean;
+    vectorProblem?: string;
     handoffErrors?: number;
     handoffQueued?: number;
     handoffsDirOk?: boolean;
@@ -46,6 +47,7 @@ function fakeDeps(
       calls.push("isEmbeddingAvailable");
       return opts.embeddingUp ?? true;
     },
+    checkVectorLength: async () => opts.vectorProblem ?? null,
     checkDatabase: async () => {
       calls.push("checkDatabase");
       return opts.databaseUp === false ? { ok: false, reason: "connect ECONNREFUSED" } : { ok: true };
@@ -155,6 +157,13 @@ describe("runReindex", () => {
     const { deps, calls } = fakeDeps({ embeddingUp: false });
     expect(await runReindex([], deps)).toBe(1);
     expect(calls).toEqual(["isEmbeddingAvailable"]);
+  });
+
+  it("vectors of the wrong length: exit 1 with the reason, before the database", async () => {
+    const { deps, calls, err } = fakeDeps({ vectorProblem: "3 numbers instead of 768" });
+    expect(await runReindex([], deps)).toBe(1);
+    expect(calls).toEqual(["isEmbeddingAvailable"]);
+    expect(err.join("\n")).toMatch(/3 numbers instead of 768.*EMBEDDING_DIMENSIONS/);
   });
 
   it("reindexes handoffs with both flags, and fails on handoff errors", async () => {

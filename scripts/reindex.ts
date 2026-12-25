@@ -14,7 +14,8 @@
  *      directory holding at least one *.json file. Otherwise exit 1, before
  *      any network or database access.
  *   2. Check the embedding server's /health. Unreachable → exit 1, before the
- *      database is touched.
+ *      database is touched. The same when a short test text comes back as a
+ *      vector that does not have EMBEDDING_DIMENSIONS numbers.
  *   3. Check the database (`SELECT 1`). Unreachable → exit 1, before any
  *      drain or index work.
  *   4. Drain `pending_embeddings` (one batch: the items that failed least often
@@ -57,7 +58,8 @@
  *   1  Any of:
  *        - handoffs requested and DATA_DIR/handoffs is missing, unreadable or
  *          holds no *.json file (checked before any network or database access);
- *        - the embedding server is unreachable (before any database access);
+ *        - the embedding server is unreachable, or returns vectors of another
+ *          length than EMBEDDING_DIMENSIONS (before any database access);
  *        - the database is unreachable (before any drain or index work);
  *        - the drain could not read pending_embeddings, or a queued row failed
  *          to embed (each is printed with content_type, content_id and error);
@@ -98,6 +100,7 @@ import { pathToFileURL } from "node:url";
 import { config } from "../src/config.js";
 import { pool, query } from "../src/db/client.js";
 import { isEmbeddingAvailable } from "../src/embeddings/client.js";
+import { checkVectorLength } from "../src/embeddings/queue.js";
 import {
   drainPendingEmbeddings,
   indexAllHandoffs,
@@ -190,6 +193,8 @@ export interface ReindexDeps {
   /** Is DATA_DIR/handoffs a readable directory with at least one *.json file? */
   checkHandoffsDir: () => Promise<{ ok: boolean; path: string; reason?: string }>;
   isEmbeddingAvailable: () => Promise<boolean>;
+  /** What is wrong with the length of the server's vectors, or null. */
+  checkVectorLength: () => Promise<string | null>;
   /** `SELECT 1` against the configured database. */
   checkDatabase: () => Promise<{ ok: boolean; reason?: string }>;
   drainPendingEmbeddings: (opts: DrainOptions) => Promise<DrainResult>;
@@ -235,6 +240,7 @@ async function checkDatabase(): Promise<{ ok: boolean; reason?: string }> {
 const defaultDeps: ReindexDeps = {
   checkHandoffsDir,
   isEmbeddingAvailable,
+  checkVectorLength,
   checkDatabase,
   drainPendingEmbeddings: (opts) => drainPendingEmbeddings(undefined, opts),
   indexAllHandoffs,
@@ -282,6 +288,15 @@ export async function runReindex(argv: string[], deps: ReindexDeps = defaultDeps
     deps.error(
       "[reindex] Embedding server is not available (EMBEDDING_URL/health). Cannot reindex. " +
         "Point EMBEDDING_URL at the host port your compose file publishes for it."
+    );
+    return 1;
+  }
+
+  const vectorProblem = await deps.checkVectorLength();
+  if (vectorProblem !== null) {
+    deps.error(
+      `[reindex] ${vectorProblem}. Cannot reindex. ` +
+        "Set EMBEDDING_DIMENSIONS to the length that the embedding server returns, here and for the server."
     );
     return 1;
   }

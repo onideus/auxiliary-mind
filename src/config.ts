@@ -78,7 +78,17 @@ export const config = {
     : defaultCorsOrigins,
   embeddingUrl: process.env.EMBEDDING_URL ?? "http://embeddings:80",
   embeddingModel: process.env.EMBEDDING_MODEL ?? "nomic-ai/nomic-embed-text-v2-moe",
-  embeddingDimensions: parseInt(process.env.EMBEDDING_DIMENSIONS ?? "768", 10),
+  // The numbers in a vector. 16000 is the most that a pgvector column takes.
+  embeddingDimensions: (function () {
+    const raw = (process.env.EMBEDDING_DIMENSIONS ?? "").trim();
+    if (raw === "") return 768;
+    const v = /^\d+$/.test(raw) ? Number(raw) : 0;
+    if (v >= 1 && v <= 16000) return v;
+    console.warn(
+      `[config] EMBEDDING_DIMENSIONS ${JSON.stringify(raw)} is not a whole number from 1 to 16000; using 768.`
+    );
+    return 768;
+  })(),
   // Abort budget for a single embedding call. An indexing call that runs out of
   // it leaves its item queued; a search returns an error. Invalid or
   // non-positive values use the default.

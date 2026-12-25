@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { config } from "../config.js";
 import { pool, query } from "../db/client.js";
 import { generateEmbedding, isEmbeddingAvailable, rerankResults } from "../embeddings/client.js";
-import { catchUpBeforeSearch, type QueueCounts } from "../embeddings/queue.js";
+import { catchUpBeforeSearch, getIndexError, type QueueCounts } from "../embeddings/queue.js";
 import { lookupEntities, computeEnvelope, emptyEnvelope, generateBoundaryNotice } from "./entities.js";
 import { expandQuery } from "./search-aliases.js";
 import { recognizeEntities, type RecognizedEntity } from "../entities/recognizer.js";
@@ -369,9 +369,11 @@ const stuckNotice = (stuck: number): string =>
 function indexStatusFields(counts: QueueCounts | null): Record<string, unknown> {
   if (!counts || counts.pending === 0) return {};
   const { pending, stuck } = counts;
+  const indexError = getIndexError();
   const notices = [
     ...(pending > stuck ? [INDEX_NOTICE] : []),
     ...(stuck > 0 ? [stuckNotice(stuck)] : []),
+    ...(indexError ? [`Nothing can be indexed at the moment. ${indexError.message}.`] : []),
   ];
   return { index_status: { pending, stuck }, index_notice: notices.join(" ") };
 }

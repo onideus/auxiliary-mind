@@ -697,7 +697,7 @@ See `.env.example` for all configuration options.
 |---|---|---|
 | `EMBEDDING_URL` | `http://embeddings:80` | TEI server endpoint |
 | `EMBEDDING_MODEL` | `nomic-ai/nomic-embed-text-v2-moe` | Embedding model name |
-| `EMBEDDING_DIMENSIONS` | `768` | Embedding vector dimensions. Must match what the embedding server returns: with another value nothing is indexed |
+| `EMBEDDING_DIMENSIONS` | `768` | Embedding vector dimensions. Must match what the embedding server returns: with another value the server indexes nothing and says so in `embedding_status` of `get_latest_handoff`, and `npm run reindex` refuses to run |
 | `EMBEDDING_TIMEOUT_MS` | `30000` | Abort budget per embedding call; on timeout an item being indexed stays queued, and a search returns an error. A search waits 10 seconds at most |
 | `EMBEDDING_DRAIN_INTERVAL_MS` | `60000` | How often the server looks for queued items to index. `0` turns this off: queued items then wait for a search or the next start, and so does a handoff that could not be queued because the database was down (it is also tried again when it is due for compaction). Each check sends a query, so on a database that suspends when idle set a longer interval or `0` |
 | `RERANKER_URL` | — | Cross-encoder reranker endpoint (optional; leave unset to disable) |

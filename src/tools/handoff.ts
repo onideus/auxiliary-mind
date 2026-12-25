@@ -8,7 +8,7 @@ import type { Handoff } from "../storage/schemas.js";
 import { mergeHandoff } from "./merge.js";
 import { compactHandoff, COMPACTED_FLAG } from "./compaction.js";
 import { getPendingEmbeddingsCount, hasPendingEmbedding, isHandoffIndexed, extractHandoffText } from "../embeddings/indexer.js";
-import { countQueue, enqueueHandoffEmbedding, processQueued } from "../embeddings/queue.js";
+import { countQueue, enqueueHandoffEmbedding, getIndexError, processQueued } from "../embeddings/queue.js";
 import { isEmbeddingAvailable, getLastEmbeddingSuccess } from "../embeddings/client.js";
 import { extractAndStore } from "../entities/pipeline.js";
 import { appendChangeBestEffort } from "../db/changes.js";
@@ -675,11 +675,13 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         getPendingEmbeddingsCount(),
         countQueue().catch(() => null),
       ]);
+      const indexError = getIndexError();
       const embeddingStatus = {
         available,
-        last_success: getLastEmbeddingSuccess(),
+        last_success: indexError ? indexError.lastSuccess : getLastEmbeddingSuccess(),
         pending_count: pendingCount,
         stuck_count: queueCounts?.stuck ?? null,
+        ...(indexError ? { error: `Nothing can be indexed. ${indexError.message}` } : {}),
       };
 
       // Both summaries come from Postgres and are null when it is unavailable.

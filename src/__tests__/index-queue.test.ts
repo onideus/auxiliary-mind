@@ -918,6 +918,46 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(await pendingRow(id)).toMatchObject({ retry_count: 0 });
     });
 
+    /** What get_latest_handoff says about the index. */
+    async function indexStatus(): Promise<any> {
+      await writeHandoffFile("h1.json", handoffBody("Any."));
+      return (await callTool("get_latest_handoff", {})).embedding_status;
+    }
+
+    it("vectors of a wrong length are reported until an item can be stored again", async () => {
+      await pushItem("note", "Before");
+      await indexNow();
+      const before = await indexStatus();
+      expect(before).not.toHaveProperty("error");
+
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      stub.answerFor("After", { vectorLength: 3 });
+      await pushItem("note", "After");
+      await sleep(5);
+      await pass();
+      await pass();
+      expect(error).toHaveBeenCalledTimes(1);
+      error.mockRestore();
+      const status = await indexStatus();
+      expect(status.error).toMatch(/\b3\b.*EMBEDDING_DIMENSIONS.*\b768\b/);
+      // The refused vectors do not count as a success.
+      expect(status.last_success).toBe(before.last_success);
+      const { index_notice } = await callTool("search_context", { query: "anything" });
+      expect(index_notice).toMatch(/Nothing can be indexed at the moment.*EMBEDDING_DIMENSIONS/);
+
+      stub.answerFor("After", "healthy");
+      await pass();
+      expect(await indexStatus()).not.toHaveProperty("error");
+    });
+
+    it("checkVectorLength says what is wrong, and nothing about a server that is down", async () => {
+      expect(await queue.checkVectorLength()).toBeNull();
+      stub.answerAll({ status: 500 });
+      expect(await queue.checkVectorLength()).toBeNull();
+      stub.answerAll({ vectorLength: 3 });
+      expect(await queue.checkVectorLength()).toMatch(/\b3\b.*EMBEDDING_DIMENSIONS.*\b768\b/);
+    });
+
     it("a refused item counts as its own failure when the server embeds other text", async () => {
       stub.answerFor("Refused 424", { status: 424 });
       stub.answerFor("Refused 413", { status: 413 });
@@ -951,6 +991,9 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       }
       expect(await pendingRow(id)).toMatchObject({ item_failures: 0, retry_count: 1 });
       expect((await pendingRow(id))?.last_error).toBe("expected 768 dimensions, not 3");
+      expect((await indexStatus()).error).toMatch(/EMBEDDING_DIMENSIONS is 3.*expected 768/);
+      stub.answerAll("healthy");
+      await indexNow();
     });
 
     it("text that the database cannot store fails five times, then once a day", async () => {

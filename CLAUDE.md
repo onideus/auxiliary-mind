@@ -240,6 +240,7 @@ src/
     task-summary.test.ts   # Integration: dynamic task_summary (Postgres-gated)
     compaction.test.ts     # Integration: handoff compaction
     compaction-modes.test.ts   # Unit: COMPACTION_MODE archive/off/in-place, archive/ vs retention
+    embedding-config.test.ts  # Unit: how EMBEDDING_DIMENSIONS and the drain interval are read
     pending-embeddings.test.ts  # Integration: queue table, drain counts (Postgres-gated)
     index-queue.test.ts    # Integration: from save to index — queue row in the save's transaction,
                            #   overtaken and failed embeddings, deletes, handoffs and compaction,
@@ -294,7 +295,7 @@ The `scripts/` directory contains tooling for one-off operations, data migration
   - **Flags:** with no flags it reindexes tasks, notes and artifacts and says it skipped handoffs; `--types` narrows to a subset. Handoffs need BOTH `--types` including `handoff` AND `--include-handoffs`; `--types handoff` alone exits 2 before touching anything, printing why: handoffs are read from `DATA_DIR`, which in a checkout is often not the deployment's. Compacted files are no reason any more: `indexAllHandoffs` uses the archived original, and counts a file without one as `skipped` when the index already has rows for it (see Cross-Layer Search).
   - **Order of steps:**
     1. When handoffs are requested, checks that `DATA_DIR/handoffs` is a readable directory with at least one `*.json` file (otherwise exit 1, naming the resolved path, before any network or database access).
-    2. Checks the embedding server (unreachable → exit 1, before any database access).
+    2. Checks the embedding server (unreachable, or a test text comes back as a vector that does not have `EMBEDDING_DIMENSIONS` numbers → exit 1, before any database access).
     3. Runs `SELECT 1` (unreachable → exit 1, naming the `PG*` variables, before any drain or index work).
     4. Drains one batch of `pending_embeddings` with `drainPendingEmbeddings(…, { skipHandoffs: true })` — always, whatever the flags, so handoff rows are excluded in the select and never read or deleted from a checkout whose `DATA_DIR` may be wrong (they are what keeps an unembedded handoff from being compacted; the server drains them). Unlike the server's own rounds, this drain also takes paused and stuck rows.
     5. Re-embeds and prints per-type `indexed`/`queued`/`failed` counts (handoffs: `indexed`/`skipped`/`queued`/`errors`). After writing a task, note or artifact it looks at the item once more (`settleItem`): one that changed since the table was read is queued again and still counts as `indexed`, one that is gone loses its index row, and otherwise the item's queue row is deleted, which also clears a stuck one.
@@ -463,7 +464,7 @@ Key variables:
 - `NOTE_HISTORY_MAX_VERSIONS` (default: `0`, unlimited) — Max `note_versions` rows kept per note; trimmed after each versioned write. `prune_note_history` is the per-note manual control.
 - `CORS_ORIGINS` (default: `https://claude.ai,https://claude.com`) — Comma-separated allowed origins.
 - `EMBEDDING_URL` (default: `http://embeddings:80`) — TEI server endpoint.
-- `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` — Model config for TEI.
+- `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` — Model config for TEI. The dimensions (default `768`, also for an empty or unusable value) must be what the server returns: otherwise nothing is indexed, `embedding_status.error` in `get_latest_handoff` and `index_notice` say so, and `npm run reindex` refuses to run. `embedChecked` in `queue.ts` is the only place that decides which length is right.
 - `EMBEDDING_TIMEOUT_MS` (default: `30000`) — Abort budget for one embedding call. On timeout an item being indexed stays queued, and a search returns an error.
 - `EMBEDDING_DRAIN_INTERVAL_MS` (default: `60000`) — How often the server looks for queued items to index. `0` turns the timer off; an invalid or negative value uses the default. With the timer off, handoff names that the database refused are tried again only at a search, when that file is due for compaction, and by reconcile at the next start. Each tick sends a query, so on a database that suspends when idle set a longer interval or `0`.
 - `ENTITY_TOOLS` (default: `auto`) — Register the six entity-graph tools and their deprecated aliases. `true` / `false` force it; `auto` (also unset or empty) turns them on when `ENTITY_EXTRACTION_ENABLED` or `ENTITY_GRAPH_ENABLED` is `true` or `ENTITY_EXTRACTION_PROVIDER` is anything but `none`. Other values warn once per process and behave as `auto`. Pure resolver `resolveEntityToolsEnabled`; `config.entityToolsEnabled` is a getter that reads the environment at access time.

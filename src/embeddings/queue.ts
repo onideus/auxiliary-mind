@@ -7,7 +7,7 @@ import { query } from "../db/client.js";
 import { withTransaction } from "../db/changes.js";
 import { ARCHIVE_DIRNAME } from "../storage/json-store.js";
 import { COMPACTED_FLAG } from "../tools/compaction.js";
-import { generateEmbedding, isEmbeddingAvailable } from "./client.js";
+import { generateEmbedding, getLastEmbeddingSuccess, isEmbeddingAvailable } from "./client.js";
 import {
   artifactIndexEntry,
   extractHandoffText,
@@ -60,6 +60,12 @@ type Stage = "embedding" | "database" | "file";
 /** Client errors that say nothing about the text: a wrong URL, key or model, or a busy server. */
 const SERVER_4XX = new Set([401, 403, 404, 408, 429]);
 
+/** The embedding server returned a vector that does not fit the index. */
+class VectorLengthError extends Error {}
+
+/** pgvector's answer to a vector that does not fit the column. */
+const PGVECTOR_LENGTH = /^expected \d+ dimensions, not \d+$/;
+
 /** SQLSTATE classes that are about the data: data exception, constraint violation, limit exceeded. */
 const DATA_SQLSTATE_CLASSES = new Set(["22", "23", "54"]);
 
@@ -77,7 +83,7 @@ function isItemFailure(stage: Stage, err: unknown): boolean {
     case "database": {
       // pgvector reports a wrong dimension in class 22 too, but there the
       // setting and the column disagree, whatever the item.
-      if (/^expected \d+ dimensions, not \d+$/.test(messageOf(err))) return false;
+      if (PGVECTOR_LENGTH.test(messageOf(err))) return false;
       const code = (err as { code?: unknown } | undefined)?.code;
       return typeof code === "string" && DATA_SQLSTATE_CLASSES.has(code.slice(0, 2));
     }
@@ -389,20 +395,64 @@ export const UPSERT_INDEX_ROW = `
     metadata = EXCLUDED.metadata,
     updated_at = now()`;
 
-/** Like embedDocument(), but refuses a vector that does not fit the index. */
+/**
+ * Why nothing can be indexed at the moment, whatever the item: vectors have
+ * another length than the index. Set by the last item that failed for this
+ * reason, until one is stored again.
+ */
+let indexError: { message: string; lastSuccess: string | null } | null = null;
+
+/**
+ * For the status in responses. `lastSuccess` is that of the last vector before
+ * the trouble began: the client counts every vector as a success.
+ */
+export const getIndexError = () => indexError;
+
+function noteIndexError(error: unknown, lastSuccess: string | null): void {
+  let message = messageOf(error);
+  if (PGVECTOR_LENGTH.test(message)) {
+    message =
+      `EMBEDDING_DIMENSIONS is ${config.embeddingDimensions}, but the search index has vectors ` +
+      `of another length (${message})`;
+  } else if (!(error instanceof VectorLengthError)) {
+    return;
+  }
+  if (!indexError) console.error(`[index-queue] Nothing can be indexed: ${message}`);
+  indexError = { message, lastSuccess: indexError ? indexError.lastSuccess : lastSuccess };
+}
+
+/**
+ * Embed a short text to see whether its vector fits the index: resolves to what
+ * is wrong, or to null. A server that does not answer is not reported here.
+ */
+export async function checkVectorLength(): Promise<string | null> {
+  try {
+    await embedChecked(PROBE_TEXT);
+  } catch (err) {
+    if (err instanceof VectorLengthError) return err.message;
+  }
+  return null;
+}
+
+/**
+ * Like embedDocument(), but refuses a vector that does not fit the index. The
+ * only place that says how long a vector has to be.
+ */
 async function embedChecked(text: string): Promise<number[]> {
   const embedding: unknown = await embedDocument(text);
   const length = Array.isArray(embedding)
     ? embedding.filter((n) => typeof n === "number").length
     : 0;
   if (length !== config.embeddingDimensions) {
-    throw new Error(
+    throw new VectorLengthError(
       `The embedding server returned a vector of ${length} numbers, but EMBEDDING_DIMENSIONS is ` +
         `${config.embeddingDimensions}`
     );
   }
   return embedding as number[];
 }
+
+const PROBE_TEXT = "index probe";
 
 /** What the items of one pass share. */
 interface Pass {
@@ -418,7 +468,7 @@ interface Pass {
 async function embedsProbe(pass: Pass): Promise<boolean> {
   if (pass.probed) return true;
   try {
-    await embedChecked("index probe");
+    await embedChecked(PROBE_TEXT);
     pass.probed = true;
   } catch {
     // The caller records the item's own error.
@@ -590,6 +640,7 @@ async function processItem(contentType: string, contentId: string, pass: Pass): 
   // Where an error comes from decides what it means. Loading a handoff reads a
   // file; everything else that is not embedding is SQL.
   let stage: Stage = "database";
+  const lastSuccess = getLastEmbeddingSuccess();
   try {
     // Read before the source is loaded. A save that commits after this read
     // raises the generation, so an older text can never pass for the newer one.
@@ -620,8 +671,11 @@ async function processItem(contentType: string, contentId: string, pass: Pass): 
       indexRows.push(indexRowParams(row.content_type, entry, await embedChecked(entry.text)));
     }
     stage = "database";
-    return { kind: (await storeIndexRows(row, indexRows, source.summaryOnly)) ? "indexed" : "superseded" };
+    const stored = await storeIndexRows(row, indexRows, source.summaryOnly);
+    if (stored && indexRows.length > 0) indexError = null;
+    return { kind: stored ? "indexed" : "superseded" };
   } catch (error) {
+    noteIndexError(error, lastSuccess);
     const ofItem =
       isItemFailure(stage, error) && (stage !== "embedding" || (await embedsProbe(pass)));
     if (row && !(await recordFailure(row, error, ofItem))) return { kind: "superseded" };
