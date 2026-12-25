@@ -312,7 +312,8 @@ jobs:
       - name: Verify /health reports the release version
         run: |
           set -euo pipefail
-          docker run -d --name release-smoke -p 127.0.0.1:3100:3100 "$STAMPED" >/dev/null
+          # A later release may require AUTH_MODE; a server that does not know it ignores it.
+          docker run -d --name release-smoke -e AUTH_MODE=none -p 127.0.0.1:3100:3100 "$STAMPED" >/dev/null
           trap 'docker rm -f release-smoke >/dev/null 2>&1 || true' EXIT
           REPORTED=""
           for _ in $(seq 1 30); do
