@@ -73,7 +73,7 @@ let stub: EmbeddingStub;
 let db: typeof import("../db/client.js");
 let queue: typeof import("../embeddings/queue.js");
 let handoffTools: typeof import("../tools/handoff.js");
-let mutableConfig: { embeddingTimeoutMs: number };
+let mutableConfig: { embeddingTimeoutMs: number; retentionCount: number };
 let client: Client;
 let app: Hono;
 
@@ -241,7 +241,7 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
     db = await import("../db/client.js");
     queue = await import("../embeddings/queue.js");
     handoffTools = await import("../tools/handoff.js");
-    mutableConfig = (await import("../config.js")).config as { embeddingTimeoutMs: number };
+    mutableConfig = (await import("../config.js")).config as typeof mutableConfig;
     await (await import("../db/migrate.js")).runMigrations();
 
     app = new Hono();
@@ -673,6 +673,23 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       await indexNow();
       expect(await chunks()).toHaveLength(1);
       expect(await indexedText(name)).toBe("a: short");
+    });
+
+    it("one that retention removes while it is being embedded stays out of the index", async () => {
+      stub.answerFor("Pruned prose.", "hold");
+      const pruned = await saved("create_handoff", handoffBody("Pruned prose."));
+      await waitFor("the request", () => stub.countReceived("Pruned prose.") === 1);
+
+      mutableConfig.retentionCount = 1;
+      try {
+        await saved("create_handoff", handoffBody("Kept prose."));
+      } finally {
+        mutableConfig.retentionCount = 0;
+      }
+      stub.release("Pruned prose.");
+      await settle();
+      expect(await indexedText(pruned.filename)).toBeUndefined();
+      expect(await pendingRow(pruned.filename)).toBeUndefined();
     });
 
     it("one that does not parse stays queued", async () => {
