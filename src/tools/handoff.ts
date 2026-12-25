@@ -43,6 +43,47 @@ function hasTaskArrays(args: Record<string, unknown>): boolean {
   return "completed" in t || "open" in t || "blocked" in t;
 }
 
+/**
+ * What a loaded handoff carries beyond the state itself: the fields the server
+ * writes into the file, and those get_latest_handoff and get_handoff add to
+ * their reply. A model may send a loaded handoff back whole. Refusing it could
+ * lose the last save of a session, so both writing tools take these fields,
+ * unpublished, and drop them: the server sets its own on every save. A field
+ * added to either reply belongs here too; the round trip in
+ * tool-replies.test.ts fails without it.
+ */
+const LOADED_FIELDS = [
+  "stored_at",
+  "schema_version",
+  "session_closed",
+  "session_closed_at",
+  "patched_from",
+  COMPACTED_FLAG,
+  "filename",
+  "retrieved_at",
+  "elapsed_seconds",
+  "same_calendar_day",
+  "stored_at_local",
+  "task_summary",
+  "task_summary_available",
+  "artifact_summary",
+  "applied_scope",
+  "filtered_fields",
+  "handoff_count",
+  "embedding_status",
+  "evidence_pulled",
+  "session_continuity",
+  "next_step",
+] as const;
+
+/** The arguments without LOADED_FIELDS, and a reply field that names those dropped (none: no field). */
+function dropLoadedFields<Args extends object>(sent: Args): { args: Args; dropped: { ignored?: string[] } } {
+  const args: Args & Partial<Record<string, unknown>> = { ...sent };
+  const ignored = LOADED_FIELDS.filter((field) => field in args);
+  for (const field of ignored) delete args[field];
+  return { args, dropped: ignored.length > 0 ? { ignored } : {} };
+}
+
 export const HANDOFFS_DIR = () => join(config.dataDir, "handoffs");
 
 /** Format current time as ISO-8601 with timezone offset. Uses IANA timezone if provided, otherwise server-local. */
@@ -491,7 +532,8 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         .optional()
         .describe("true on the last write of a session: marks the session closed. Default false."),
     },
-    async (args) => {
+    async (sent) => {
+      const { args, dropped } = dropLoadedFields(sent);
       const argsBytes = Buffer.byteLength(JSON.stringify(args), "utf-8");
       console.log(`[create_handoff] args size: ${argsBytes} bytes`);
 
@@ -585,8 +627,11 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         session_closed: sessionClosed,
         session_closed_at: sessionClosed ? storedAt : null,
         next_step: computeNextStep(handoff, taskSummary),
+        ...dropped,
       });
-    }
+    },
+    {},
+    LOADED_FIELDS
   );
 
   // ── get_latest_handoff ─────────────────────────────────────────
@@ -716,7 +761,8 @@ export function registerHandoffTools(mcpServer: McpServer): void {
           "filename from get_latest_handoff (or your last create_handoff / update_handoff). If a newer handoff exists: HANDOFF_CONFLICT, nothing saved."
         ),
     },
-    async (args) => {
+    async (sent) => {
+      const { args, dropped } = dropLoadedFields(sent);
       const argsBytes = Buffer.byteLength(JSON.stringify(args), "utf-8");
       console.log(`[update_handoff] args size: ${argsBytes} bytes`);
 
@@ -864,7 +910,10 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         schema_version: SCHEMA_VERSION,
         session_closed: sessionClosed,
         session_closed_at: sessionClosed ? newStoredAt : null,
+        ...dropped,
       });
-    }
+    },
+    {},
+    LOADED_FIELDS
   );
 }

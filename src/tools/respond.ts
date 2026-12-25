@@ -151,19 +151,31 @@ export type ToolHandler<Shape extends z.ZodRawShape> = (
   ctx: ServerContext
 ) => Promise<CallToolResult>;
 
-/** The one place a tool reaches the SDK. */
+/**
+ * The one place a tool reaches the SDK. `tolerated` names parameters that the
+ * check lets through although the schema does not publish them; the handler
+ * gets them too, and has to say in its reply what it did with them.
+ */
 export function addTool<Shape extends z.ZodRawShape>(
   mcpServer: McpServer,
   name: string,
   description: string,
   kind: ToolKind,
   shape: Shape,
-  handler: ToolHandler<Shape>
+  handler: ToolHandler<Shape>,
+  tolerated: readonly string[] = []
 ): void {
   // Strict: an unknown parameter is refused, and `additionalProperties: false`
   // is published. The meta call removes the `$schema` line, which costs about
   // 60 characters per tool in tools/list and says nothing a client needs.
   const strict = z.strictObject(shape).meta({ $schema: undefined });
+  const accepted =
+    tolerated.length === 0
+      ? strict
+      : z.strictObject({
+          ...Object.fromEntries(tolerated.map((name) => [name, z.unknown().optional()])),
+          ...shape,
+        });
 
   // The SDK checks the arguments before it calls a tool, and answers a failure
   // with plain text. So it gets a schema that publishes the strict one but
@@ -178,7 +190,7 @@ export function addTool<Shape extends z.ZodRawShape>(
     { description, inputSchema, annotations: TOOL_HINTS[kind] },
     async (raw: unknown, ctx: ServerContext) => {
       const args = raw ?? {};
-      const parsed = strict.safeParse(args);
+      const parsed = accepted.safeParse(args);
       if (!parsed.success) {
         return invalidArguments(name, Object.keys(shape), args, parsed.error.issues);
       }

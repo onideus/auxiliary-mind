@@ -1,4 +1,7 @@
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Tool } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -29,6 +32,7 @@ vi.mock("../embeddings/queue.js", async (importOriginal) => ({
   catchUpBeforeSearch: vi.fn().mockResolvedValue(null),
 }));
 
+import { config } from "../config.js";
 import { pool, query } from "../db/client.js";
 import { isEmbeddingAvailable } from "../embeddings/client.js";
 import { TOOL_ALIASES } from "../tools/tool-aliases.js";
@@ -373,6 +377,94 @@ describe("replies of the tools themselves", () => {
       isError: true,
       blocks: 1,
       body: { error: true, code: "DB_ERROR", message: "no database in this test" },
+    });
+  });
+});
+
+describe("a loaded handoff sent back whole", () => {
+  const mutableConfig = config as { dataDir: string };
+  const savedDataDir = config.dataDir;
+  const state = {
+    active_context: { step: "review", session_meta: { label: "2026-01-01-v01" } },
+    operational_state: { mood: "calm" },
+    tone_notes: "Be terse.",
+    timezone: "UTC",
+  };
+
+  beforeEach(async () => {
+    mutableConfig.dataDir = await mkdtemp(join(tmpdir(), "loaded-handoff-"));
+  });
+  afterEach(async () => {
+    await rm(config.dataDir, { recursive: true, force: true });
+    mutableConfig.dataDir = savedDataDir;
+  });
+
+  const file = (filename: unknown) => join(config.dataDir, "handoffs", filename as string);
+  const stored = async (filename: unknown) => JSON.parse(await readFile(file(filename), "utf-8")) as Args;
+
+  /** A handoff with everything a file can carry: closed, patched, compacted. */
+  async function fullHandoff(): Promise<string> {
+    await call("create_handoff", state);
+    const { body } = await call("update_handoff", { tone_notes: state.tone_notes, final: true });
+    const content = await stored(body.filename);
+    expect(content).toHaveProperty("patched_from");
+    await writeFile(file(body.filename), JSON.stringify({ ...content, _compacted: true }));
+    return body.filename as string;
+  }
+
+  describe.each(["create_handoff", "store_handoff", "update_handoff", "patch_handoff"])("through %s", (tool) => {
+    it("is saved without the server's own fields, and the reply names them", async () => {
+      const filename = await fullHandoff();
+      for (const [reader, readerArgs] of [
+        ["get_latest_handoff", {}],
+        ["get_latest_handoff", { scope: "work" }],
+        ["get_latest_handoff", { scope: "personal" }],
+        ["get_handoff", { filename }],
+        ["get_handoff", { filename, scope: "work" }],
+      ] as const) {
+        const loaded = (await call(reader, readerArgs)).body;
+        const label = `${reader} ${JSON.stringify(readerArgs)}`;
+        const reply = await call(tool, loaded);
+        expect(reply.isError, `${label}: ${reply.body.message}`).toBeUndefined();
+        const own = Object.keys(loaded).filter((k) => !(k in state));
+        expect([...(reply.body.ignored as string[])].sort(), label).toEqual(own.sort());
+
+        // Sent back, session_closed does not close the session; only `final` does.
+        expect(reply.body.session_closed, label).toBe(false);
+        const saved = await stored(reply.body.filename);
+        expect(saved, label).not.toHaveProperty("session_closed");
+        expect(saved.stored_at, label).not.toBe(loaded.stored_at);
+        expect(saved.tone_notes, label).toBe(state.tone_notes);
+        const added = ["stored_at", "schema_version", "patched_from", "_compacted"];
+        for (const key of Object.keys(saved)) expect([...Object.keys(state), ...added], label).toContain(key);
+        if (tool === "create_handoff") expect(saved, label).not.toHaveProperty("_compacted");
+      }
+    });
+
+    it("is still refused for a misspelt parameter beside them, and nothing is saved", async () => {
+      await fullHandoff();
+      const loaded = (await call("get_latest_handoff", {})).body;
+      const before = await readdir(join(config.dataDir, "handoffs"));
+      const reply = await call(tool, { ...loaded, tone_note: "x" });
+      expect(refusedPaths(reply, tool)).toEqual(["tone_note"]);
+      expect(reply.body.message).not.toContain("stored_at");
+      expect(await readdir(join(config.dataDir, "handoffs"))).toEqual(before);
+    });
+
+    it("has nothing to save when only the server's fields are sent", async () => {
+      const reply = await call(tool, { stored_at: "2026-01-01T00:00:00Z", task_summary: null });
+      expect(reply.body.code).toMatch(/^EMPTY_(HANDOFF|PATCH)$/);
+    });
+
+    it("does not count the server's fields toward the size limit", async () => {
+      await call("create_handoff", state);
+      const reply = await call(tool, { tone_notes: "x", task_summary: { items: "y".repeat(100_001) } });
+      expect(reply.isError).toBeUndefined();
+    });
+
+    it("has no `ignored` in the reply to an ordinary save", async () => {
+      await call("create_handoff", state);
+      expect((await call(tool, { tone_notes: "x" })).body).not.toHaveProperty("ignored");
     });
   });
 });

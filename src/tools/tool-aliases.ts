@@ -53,7 +53,7 @@ export interface LegacyAdapter {
  * Register a tool under `name` and, while LEGACY_TOOL_NAMES is on, under each
  * deprecated name from TOOL_ALIASES. An alias gets the same kind, schema and
  * handler (unless `adapters` supplies one for that old name), the
- * deprecation description, and logs one line per call so remaining callers
+ * deprecation description and the same `tolerated` names (see addTool), and logs one line per call so remaining callers
  * show up in the server log.
  */
 export function registerTool<Args extends z.ZodRawShape>(
@@ -63,9 +63,10 @@ export function registerTool<Args extends z.ZodRawShape>(
   kind: ToolKind,
   schema: Args,
   handler: ToolHandler<Args>,
-  adapters: Record<string, LegacyAdapter> = {}
+  adapters: Record<string, LegacyAdapter> = {},
+  tolerated: readonly string[] = []
 ): void {
-  addTool(mcpServer, name, description, kind, schema, handler);
+  addTool(mcpServer, name, description, kind, schema, handler, tolerated);
   if (!config.legacyToolNames) return;
 
   for (const oldName of legacyNamesFor(name)) {
@@ -76,7 +77,7 @@ export function registerTool<Args extends z.ZodRawShape>(
       console.log(`[deprecated-tool] ${oldName} called; use ${name}`);
       return target(args, ctx);
     }) as ToolHandler<Args>;
-    addTool(mcpServer, oldName, aliasDescription(name), kind, aliasSchema, aliasHandler);
+    addTool(mcpServer, oldName, aliasDescription(name), kind, aliasSchema, aliasHandler, tolerated);
   }
 }
 

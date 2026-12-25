@@ -226,7 +226,7 @@ List and search replies carry `found`: `true` when the reply holds at least one 
 | `DB_ERROR` | PostgreSQL could not be reached or failed. |
 | `INTERNAL_ERROR` | An unexpected failure in the server; the server log has the details. |
 
-Some tools have codes of their own, which their descriptions name. Unknown parameters are refused, never ignored, so a misspelt name cannot be lost. A call to a tool that does not exist is a JSON-RPC error (`-32602`), as the protocol asks.
+Some tools have codes of their own, which their descriptions name. Unknown parameters are refused, so a misspelt name cannot be lost. One exception: a loaded handoff may be sent back whole to `create_handoff` or `update_handoff`. The fields the server had added are then not stored, and the reply names them in `ignored`. A call to a tool that does not exist is a JSON-RPC error (`-32602`), as the protocol asks.
 
 ## Health Checks
 
