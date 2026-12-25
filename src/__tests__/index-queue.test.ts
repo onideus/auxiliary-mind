@@ -692,6 +692,36 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
       expect(await pendingRow(pruned.filename)).toBeUndefined();
     });
 
+    it("one that a bulk reindex left half indexed is completed before it is compacted", async () => {
+      const handoff = {
+        ...handoffBody("x"),
+        active_context: { a: "alpha ".repeat(500), b: "beta ".repeat(500), c: "gamma ".repeat(500) },
+      };
+      const compactedInPart = { ...handoff, _compacted: true };
+      const { indexHandoff } = await import("../embeddings/indexer.js");
+      stub.answerFor("gamma", { status: 413 });
+      for (const [name, body] of [["h1.json", handoff], ["h2.json", compactedInPart]] as const) {
+        await writeHandoffFile(name, body);
+        await expect(indexHandoff(name, body)).rejects.toThrow("413");
+        expect(await indexedText(name)).toContain("alpha");
+      }
+      stub.answerFor("gamma", "healthy");
+
+      await handoffTools.compactPreviousHandoff("h1.json");
+      expect(await isCompacted("h1.json")).toBe(false);
+      expect(await queuedIds()).toEqual(["h1.json"]);
+
+      // Reconcile finds it as well, and leaves the compacted one alone.
+      await db.query("DELETE FROM pending_embeddings");
+      await queue.reconcileIndexQueue();
+      expect(await queuedIds()).toEqual(["h1.json"]);
+
+      await indexNow();
+      expect(await indexedText("h1.json")).toContain("gamma");
+      await handoffTools.compactPreviousHandoff("h1.json");
+      expect(await isCompacted("h1.json")).toBe(true);
+    });
+
     it("one that does not parse stays queued", async () => {
       const name = await writeHandoffFile("broken.json", "{ not json");
       await queue.enqueueHandoffEmbedding(name);

@@ -300,8 +300,9 @@ export function filterByScope(
  * Skips handoffs that are already compacted (nothing left to save — archiving
  * a gutted file as though it were the original would be a lie), that still
  * have pending embeddings (content hasn't been indexed yet), or that have text
- * but no index row. The last kind was saved while the database was down: it is
- * queued here and left alone.
+ * that is not completely in the index. The last kind was saved while the
+ * database was down, or a bulk reindex of it was interrupted: it is queued here
+ * and left alone.
  *
  * Exported for tests; create_handoff is the only production caller.
  */

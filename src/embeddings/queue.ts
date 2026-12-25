@@ -216,15 +216,25 @@ export async function hasPendingEmbedding(
 }
 
 /**
- * Whether the index holds any row of a handoff. Returns false on query
+ * The handoffs whose text is all in the index. A bulk reindex writes chunk by
+ * chunk, so one that was interrupted leaves fewer rows than total_chunks. A
+ * row without total_chunks is a whole handoff, from before chunking.
+ */
+const INDEXED_HANDOFFS = `
+  SELECT split_part(content_id, '#', 1) AS filename
+  FROM embeddings WHERE content_type = 'handoff'
+  GROUP BY 1
+  HAVING count(*) >= COALESCE(max((metadata->>'total_chunks')::int), 1)`;
+
+/**
+ * Whether the index holds the whole text of a handoff. Returns false on query
  * failure: compaction must not rewrite a file whose text may not be indexed.
  */
 export async function isHandoffIndexed(filename: string): Promise<boolean> {
   try {
     const result = await query<{ exists: boolean }>(
       `SELECT EXISTS (
-         SELECT 1 FROM embeddings
-         WHERE content_type = 'handoff' AND split_part(content_id, '#', 1) = $1
+         SELECT 1 FROM (${INDEXED_HANDOFFS}) i WHERE i.filename = $1
        ) AS exists`,
       [filename]
     );
@@ -742,7 +752,7 @@ export async function reconcileIndexQueue(): Promise<void> {
   }
   console.log(
     `[index-queue] Queued items that were not in the index: ${counts.join(", ")}; ` +
-      `compacted handoffs without index rows, left alone: ${compacted}`
+      `compacted handoffs not fully indexed, left alone: ${compacted}`
   );
 }
 
@@ -760,8 +770,7 @@ async function reconcileHandoffs(): Promise<{ queued: number; compacted: number 
   if (files.length === 0) return { queued: 0, compacted: 0 };
 
   const known = await query<{ filename: string }>(
-    `SELECT split_part(content_id, '#', 1) AS filename
-     FROM embeddings WHERE content_type = 'handoff'
+    `${INDEXED_HANDOFFS}
      UNION
      SELECT content_id FROM pending_embeddings WHERE content_type = 'handoff'`
   );
@@ -792,8 +801,7 @@ async function reconcileHandoffs(): Promise<{ queued: number; compacted: number 
     `INSERT INTO pending_embeddings (content_type, content_id)
      SELECT 'handoff', f.name FROM unnest($1::text[]) WITH ORDINALITY AS f(name, n)
      WHERE NOT EXISTS (
-       SELECT 1 FROM embeddings e
-       WHERE e.content_type = 'handoff' AND split_part(e.content_id, '#', 1) = f.name
+       SELECT 1 FROM (${INDEXED_HANDOFFS}) i WHERE i.filename = f.name
      )
      ORDER BY f.n
      ON CONFLICT (content_type, content_id) DO NOTHING`,

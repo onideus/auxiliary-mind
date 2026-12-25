@@ -5,7 +5,7 @@
  * idempotent.
  *
  * Skips handoffs whose embedding is still queued in pending_embeddings, and
- * handoffs with text that has no row in the search index: compacting those
+ * handoffs whose text is not completely in the index: compacting those
  * before they're indexed would make their content unsearchable. The server
  * works on its queue, and queues the unindexed files at its next start. Run
  * this again after that: create_handoff only looks at the handoff right before
@@ -133,7 +133,7 @@ async function main(): Promise<void> {
       ) {
         summary.skipped_pending++;
         console.log(
-          `[compact-history] Skipped ${filename}: not in the search index and not queued; ` +
+          `[compact-history] Skipped ${filename}: not completely in the search index and not queued; ` +
             "the server queues it at its next start"
         );
         continue;
