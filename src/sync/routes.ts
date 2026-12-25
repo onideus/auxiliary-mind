@@ -31,6 +31,11 @@ import { HANDOFFS_DIR } from "../tools/handoff.js";
  * Semantics:
  *   - `seq` (BIGSERIAL) is the authoritative cursor. `changed_at` is display
  *     only — never make sync decisions from timestamps.
+ *   - A client that follows `next_cursor` receives every committed change. A
+ *     change whose turn has not come, because a write with a lower number is
+ *     still open, arrives with a later pull (see `readChangesAfter`).
+ *   - A client takes its cursor only from `next_cursor`, never from the `seq`
+ *     of a push result: changes of others may lie below that number.
  *   - Snapshot application on GET /sync/changes MUST be idempotent. Pulling
  *     the same range twice must produce the same end state on the client.
  *   - POST /sync/push rejects individual stale ops, never batch-fails. A
