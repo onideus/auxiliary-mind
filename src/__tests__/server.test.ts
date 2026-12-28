@@ -169,20 +169,21 @@ describe("Health", () => {
     expect(typeof embeddingStatus.available).toBe("boolean");
   });
 
-  it("GET /health/ready returns 200 with writable=true when data dir is writable", async () => {
+  it("GET /health/ready returns 503 with writable=true when the configured database is down", async () => {
     const res = await fetch(`${BASE_URL}/health/ready`);
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(503);
     const body = await res.json() as Record<string, unknown>;
-    expect(body.status).toBe("ok");
+    expect(body.status).toBe("degraded");
     expect(body.writable).toBe(true);
+    expect(body.database).toBe("unavailable");
     expect(typeof body.uptime).toBe("number");
   });
 
-  it("GET /health/ready response contains ONLY status, writable, and uptime", async () => {
+  it("GET /health/ready response contains ONLY status, writable, database, and uptime", async () => {
     const res = await fetch(`${BASE_URL}/health/ready`);
     const body = await res.json() as Record<string, unknown>;
     const keys = Object.keys(body).sort();
-    expect(keys).toEqual(["status", "uptime", "writable"].sort());
+    expect(keys).toEqual(["status", "uptime", "writable", "database"].sort());
   });
 
   // Negative test (proxy-side): verifies the auth bypass is scoped to /health.

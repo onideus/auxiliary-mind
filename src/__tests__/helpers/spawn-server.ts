@@ -50,11 +50,12 @@ export interface ScriptResult {
  * delete whatever the suite needs). The child's stdout and stderr are drained
  * with no-op listeners so a full pipe buffer can never block the server when
  * many suites run in parallel; suites that want the output (e.g. the response
- * logging suite) attach their own additional listeners.
+ * logging suite) attach their own additional listeners. `cwd` is the checkout to
+ * run, for a suite that starts an altered copy.
  */
-export function spawnServer(env: NodeJS.ProcessEnv): ChildProcess {
+export function spawnServer(env: NodeJS.ProcessEnv, cwd = process.cwd()): ChildProcess {
   const proc = spawn(process.execPath, [TSX_CLI, "src/server.ts"], {
-    cwd: process.cwd(),
+    cwd,
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });

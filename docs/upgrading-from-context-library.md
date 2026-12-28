@@ -2,6 +2,7 @@
 
 This project was renamed from Context Library to Auxiliary Mind. This
 document is for owners of an existing deployment under the old name.
+For ordinary upgrades from one version to the next, see [Upgrading, and going back](upgrading.md).
 
 ## What changed
 

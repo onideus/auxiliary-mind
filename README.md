@@ -210,17 +210,19 @@ The server also registers three MCP prompts as workflow entry points: `session_s
 The server exposes two health endpoints:
 
 - **`GET /health`** — Basic liveness check. Returns server status, version, uptime, and whether the embedding server is reachable.
-- **`GET /health/ready`** — Readiness check. Verifies the data directory is writable. Returns `"ok"` (HTTP 200) or `"degraded"` (HTTP 503) accordingly.
+- **`GET /health/ready`** — Readiness check. Verifies that the data directory is writable and asks the database for its state. Returns `"ok"` (HTTP 200) or `"degraded"` (HTTP 503) accordingly.
 
-Both return JSON. Use `/health` for uptime monitoring and `/health/ready` after deployment to confirm the server can write data.
+Both return JSON. Use `/health` for uptime monitoring and `/health/ready` after deployment to confirm the server can write data and its database is up to date.
 
 ```bash
 curl http://localhost:3100/health
 # {"status":"ok","version":"<version>","uptime":42,"embedding_status":{"available":true}}
 
 curl http://localhost:3100/health/ready
-# {"status":"ok","writable":true,"uptime":42}
+# {"status":"ok","writable":true,"database":"ok","uptime":42}
 ```
+
+`database` is `ok`, `not_configured` (no database set up, which is fine for handoffs only), `unavailable`, `migrations_pending` or `newer_than_server`. The last three answer 503, although handoffs still work. [docs/upgrading.md](docs/upgrading.md#4-what-the-ready-check-says) explains each one.
 
 `version` depends on the build: a released image reports its release version (`X.Y.Z`), an image built from `main` reports `0.0.0-sha.<hash>`, and a source checkout reports `0.0.0-development`. `embedding_status.available` is `true` when the TEI server answers its health check, `false` when it does not (including deployments without Tier 3), and `null` if the check itself failed; the result is cached for about 10 seconds.
 
@@ -553,6 +555,8 @@ docker compose up -d
 
 For Tier 2 (Postgres) or Tier 3 (embeddings), download the additional compose files from the repo and stack them as described in [Deployment Tiers](#deployment-tiers).
 
+To move to a newer version, or back to an older one, see [docs/upgrading.md](docs/upgrading.md).
+
 ## Security Scanning Setup (Maintainer)
 
 Three scans gate code on its way in, and none needs an account or secret. Only high and critical severity findings block; medium and low are reported but do not fail anything.
@@ -640,13 +644,19 @@ Common causes:
 - Missing or expired TLS certificates in `proxy-certs/`
 
 **`/health/ready` returns `"degraded"`**
-The data directory is not writable. Check ownership (UID 999) and that the volume mount exists.
+If the answer has `"writable":false`, the data directory is not writable: check ownership (UID 999) and that the volume mount exists. Otherwise look at `database`:
+- `unavailable`: a database is configured, but the server cannot use it, or it is read-only. Check that Postgres is running and the `PG*` variables; the server's log has the reason.
+- `migrations_pending`: the database is not up to date. Look in the log for `Migration ... failed`.
+- `newer_than_server`: a newer version of the server has upgraded this database. See [docs/upgrading.md](docs/upgrading.md#3-go-back).
 
 **Embeddings return errors but tasks still work**
 This is expected graceful degradation. Check that your embedding server is running and reachable at `EMBEDDING_URL`. If it's on a separate machine, ensure the hostname resolves from inside the Docker network.
 
-**Postgres migrations skipped on startup**
-If you see `Postgres migrations skipped — database not available`, the server is running in Tier 1 mode (handoffs only). This is normal if you didn't include `docker-compose.postgres.yml`.
+**`No database configured` or `Cannot use the database` on startup**
+The server is running in Tier 1 mode (handoffs only). `No database configured` is normal if you didn't include `docker-compose.postgres.yml`. `Cannot use the database: <reason>` means that the `PG*` variables name a database that the server cannot use; it tries again in the background, after 1, 2, 4, 8 and then every 15 minutes.
+
+**The server stops with `this database was used by a newer version`**
+An older version was started on a database that a newer one has upgraded. Start the newer version again, or restore the backup you made before upgrading: [docs/upgrading.md](docs/upgrading.md#3-go-back).
 
 **`npm install` fails with missing tarball (e.g., `zod-to-json-schema`)**
 Corporate npm registries (Artifactory, Nexus) may not proxy all transitive dependencies from the public npm registry. Either run `npm install` on a non-corporate network, configure your registry to proxy the missing package, or request the package be added to your organization's allowlist.
