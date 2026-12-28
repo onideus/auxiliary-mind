@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
+import { registerTool } from "./tool-aliases.js";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { read } from "../storage/json-store.js";
@@ -46,7 +47,8 @@ Returns the handoff fields plus task_summary, task_summary_available, artifact_s
 
 export function registerHandoffNavTools(mcpServer: McpServer): void {
   // ── list_handoffs ──────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "list_handoffs",
     LIST_HANDOFFS_DESCRIPTION,
     {
@@ -142,7 +144,8 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
   );
 
   // ── get_handoff ────────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "get_handoff",
     GET_HANDOFF_DESCRIPTION,
     {

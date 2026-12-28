@@ -1,9 +1,9 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { serve } from "@hono/node-server";
-import { StreamableHTTPTransport } from "@hono/mcp";
 import { config } from "./config.js";
-import { createMcpServer, version } from "./mcp-server.js";
+import { version } from "./mcp-server.js";
+import { createMcpHttpHandler } from "./mcp-handler.js";
 import { registerSyncRoutes } from "./sync/routes.js";
 import { registerProvider } from "./entities/registry.js";
 import { createOllamaProviderFromConfig } from "./entities/providers/ollama.js";
@@ -27,7 +27,14 @@ app.use(
   cors({
     origin: config.corsOrigins,
     allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowHeaders: ["Content-Type", "Authorization", "mcp-session-id"],
+    allowHeaders: [
+      "Content-Type",
+      "Authorization",
+      "mcp-session-id",
+      "mcp-protocol-version",
+      "mcp-method",
+      "mcp-name",
+    ],
     exposeHeaders: ["WWW-Authenticate", "mcp-session-id"],
   })
 );
@@ -112,9 +119,8 @@ app.get("/health/ready", async (c) => {
 registerSyncRoutes(app);
 
 // ── MCP transport route (authenticated) ─────────────────────
-// One stateless McpServer per request, built by createMcpServer() in
-// mcp-server.ts. The transport must be per-request too: @hono/mcp >= 0.4
-// throws if a transport without sessionIdGenerator handles a second request.
+// One stateless McpServer per request; see mcp-handler.ts.
+const mcpHandler = createMcpHttpHandler();
 
 /**
  * Extract the SSE `data:` payload from a buffered MCP response body so we
@@ -173,29 +179,13 @@ app.post("/mcp", async (c) => {
   // queueMicrotask below, after the response is already on the wire.
   const requestClone = c.req.raw.clone();
 
-  const server = createMcpServer();
   let response: Response;
   let handlerError: Error | null = null;
   try {
-    // @hono/mcp >= 0.3 accepts a missing or partial Accept header by default;
-    // keep the MCP-spec contract (must accept application/json AND text/event-stream).
-    const transport = new StreamableHTTPTransport({ strictAcceptHeader: true });
-    await server.connect(transport);
-    const transportResponse = await transport.handleRequest(c);
-    if (transportResponse) {
-      response = transportResponse;
-    } else {
-      console.error(`[${new Date().toISOString()}] [mcp] transport.handleRequest returned undefined`);
-      server.close();
-      response = c.json(
-        { jsonrpc: "2.0", error: { code: -32603, message: "No response" }, id: null },
-        500
-      );
-    }
+    response = await mcpHandler.fetch(c.req.raw);
   } catch (err) {
     handlerError = err as Error;
     console.error(`[${new Date().toISOString()}] [mcp] Handler error:`, err);
-    server.close();
     response = c.json(
       { jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null },
       500
@@ -254,7 +244,9 @@ async function logMcpResponse(opts: ResponseLogOptions): Promise<void> {
     let toolLabel: string | null = null;
     let requestId: unknown = null;
     try {
-      const parsedReq = await opts.requestClone.json();
+      // A refused oversized body is never read to its end, so waiting for it
+      // could wait for ever and lose this log line.
+      const parsedReq = opts.httpStatus === 413 ? null : await opts.requestClone.json();
       toolLabel = deriveToolLabel(parsedReq);
       if (parsedReq && typeof parsedReq === "object") {
         requestId = (parsedReq as Record<string, unknown>).id ?? null;
@@ -295,7 +287,7 @@ async function logMcpResponse(opts: ResponseLogOptions): Promise<void> {
     }
 
     const logEntry: Record<string, unknown> = {
-      level: opts.handlerError ? "error" : "info",
+      level: opts.handlerError || opts.httpStatus >= 500 ? "error" : "info",
       type: "mcp_response",
       correlation_id: opts.correlationId,
       tool: toolLabel,

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool } from "@modelcontextprotocol/client";
 import { TOOL_ALIASES } from "../tools/tool-aliases.js";
 import { connectInMemory, listToolsInMemory } from "./helpers/in-memory-tools.js";
 
@@ -22,9 +22,9 @@ import { connectInMemory, listToolsInMemory } from "./helpers/in-memory-tools.js
  */
 
 /** JSON.stringify({ tools }).length with LEGACY_TOOL_NAMES=false. */
-const MAX_TOOLS_LIST_CHARS_LEGACY_OFF = 48_000;
+const MAX_TOOLS_LIST_CHARS_LEGACY_OFF = 47_000;
 /** JSON.stringify({ tools }).length with the deprecated aliases registered. */
-const MAX_TOOLS_LIST_CHARS_LEGACY_ON = 58_500;
+const MAX_TOOLS_LIST_CHARS_LEGACY_ON = 57_500;
 /** Sum of description lengths over non-alias tools, legacy off. */
 const MAX_DESCRIPTION_SUM = 18_000;
 /** Longest single non-alias tool description, legacy off (fixed cap). */

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
 import { query } from "../db/client.js";
 import { config } from "../config.js";
@@ -110,7 +110,8 @@ export function registerEntityTools(mcpServer: McpServer): void {
   }
 
   // ── extract_entities ─────────────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "extract_entities",
     EXTRACT_ENTITIES_DESC,
     {
@@ -482,7 +483,8 @@ export function registerEntityTools(mcpServer: McpServer): void {
   );
 
   // ── list_extraction_runs ──────────────────────────────────────────────────
-  mcpServer.tool(
+  registerTool(
+    mcpServer,
     "list_extraction_runs",
     LIST_EXTRACTION_RUNS_DESC,
     {

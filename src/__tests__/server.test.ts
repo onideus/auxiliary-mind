@@ -197,6 +197,21 @@ describe("Health", () => {
   });
 });
 
+describe("MCP Transport — CORS", () => {
+  it("lets a browser client send the headers a 2026-07-28 request needs", async () => {
+    const res = await fetch(`${BASE_URL}/mcp`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://claude.ai",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "mcp-protocol-version, mcp-method, mcp-name",
+      },
+    });
+    const allowed = (res.headers.get("access-control-allow-headers") ?? "").toLowerCase().split(/\s*,\s*/);
+    expect(allowed).toEqual(expect.arrayContaining(["mcp-protocol-version", "mcp-method", "mcp-name"]));
+  });
+});
+
 describe("MCP Transport — Content Negotiation", () => {
   it("POST /mcp without Accept header returns error", async () => {
     const res = await fetch(`${BASE_URL}/mcp`, {
@@ -207,8 +222,7 @@ describe("MCP Transport — Content Negotiation", () => {
       },
       body: JSON.stringify(jsonrpc("initialize")),
     });
-    // Transport throws on missing Accept header — returns 500 with JSON-RPC error
-    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.status).toBe(406);
     const body = await res.json();
     expect(body).toHaveProperty("jsonrpc", "2.0");
     expect(body).toHaveProperty("error");
@@ -216,8 +230,8 @@ describe("MCP Transport — Content Negotiation", () => {
     expect(body.error).toHaveProperty("message");
   });
 
-  // @hono/mcp >= 0.4 throws when a session-less transport handles a second
-  // request; the route must build a fresh transport + McpServer per POST.
+  // The endpoint keeps no session: every POST is served by a fresh McpServer,
+  // so one request after another must each get its answer.
   it("serves sequential requests on the stateless endpoint", async () => {
     const init = await mcpPost(
       jsonrpc("initialize", {
@@ -230,7 +244,7 @@ describe("MCP Transport — Content Negotiation", () => {
     const initData = (await parseSseResponse(init)) as any;
     expect(initData.result).toBeDefined();
 
-    // Notifications get 202 with no body (@hono/mcp >= 0.3.6).
+    // Notifications get 202 with no body.
     const notify = await mcpPost({ jsonrpc: "2.0", method: "notifications/initialized" });
     expect(notify.status).toBe(202);
 

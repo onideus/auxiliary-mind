@@ -3,7 +3,7 @@
  * Storage layer is mocked; no real DB or provider calls.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
 

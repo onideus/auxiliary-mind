@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
 import { config } from "./config.js";
 import { registerHandoffTools } from "./tools/handoff.js";
 import { registerHandoffNavTools } from "./tools/handoff-nav.js";
@@ -34,7 +34,12 @@ export function createMcpServer(): McpServer {
       name: config.serverName,
       version,
     },
-    { instructions: SERVER_INSTRUCTIONS }
+    {
+      instructions: SERVER_INSTRUCTIONS,
+      // The tool and prompt lists are fixed for the life of the process. Saying
+      // so keeps clients from holding a change-notification stream open.
+      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
+    }
   );
   registerHandoffTools(server);
   registerHandoffNavTools(server);
