@@ -78,7 +78,7 @@ list_artifacts({
 })
 ```
 
-Three artifacts come back in order (execution_order 1, 2, 3). List items carry only summary fields, so the interceptor fetches the first with `get_artifact`, checks its dependencies (empty — nothing to wait on), and claims it:
+Three artifacts come back in order (execution_order 1, 2, 3). List items carry only summary fields, so the interceptor fetches the first with `get_artifact`, checks its dependencies (empty — nothing to wait on), recomputes SHA-256 over `content` and compares it to `metadata.content_hash` (they match), and claims it:
 
 ```
 update_artifact({
@@ -89,7 +89,7 @@ update_artifact({
 })
 ```
 
-The call returns the row with status `executing`, and a `get_artifact` re-read still shows `claimed_by: "interceptor-a"`. No other interceptor will pick this artifact up from its `ready` poll.
+The call returns the row with status `executing`. Any other claim that sends `expected_status: "ready"` now gets `STATUS_CONFLICT`, and no other interceptor will pick this artifact up from its `ready` poll.
 
 ## Step 5 — Executor runs the prompt
 
@@ -98,10 +98,9 @@ The interceptor:
 1. Resolves target from `metadata.target_repo` and `metadata.base_branch`.
 2. Fresh-clones the target repo into a working directory.
 3. Creates the working branch (`pipeline/health-verbose-endpoint`) from `main`.
-4. Recomputes SHA-256 over the artifact's `content` and compares to `metadata.content_hash` — they match.
-5. Invokes the agentic coding CLI with the artifact's `content` as the prompt. **No wrapping, no paraphrasing.**
-6. Waits for the CLI to exit. It produces a diff: new route handler, new checks subdirectory, config change, integration test, README and `.env.example` updates.
-7. Commits as the pipeline identity, pushes the branch.
+4. Invokes the agentic coding CLI with the artifact's `content` as the prompt. **No wrapping, no paraphrasing.**
+5. Waits for the CLI to exit. It produces a diff: new route handler, new checks subdirectory, config change, integration test, README and `.env.example` updates.
+6. Commits as the pipeline identity, pushes the branch.
 
 ## Step 6 — PR opened, CI triggers, adversarial review runs
 
@@ -210,7 +209,7 @@ This walkthrough uses exactly these MCP tool calls:
 - `create_handoff` (session close)
 - `update_artifact` (three promotions to `ready`, then per-artifact `executing` and `completed` transitions)
 - `list_artifacts` (interceptor poll)
-- `get_artifact` (full artifact — dependencies, metadata, content — before the claim, and the re-read after it)
+- `get_artifact` (full artifact — dependencies, metadata, content — before the claim)
 - `create_note` (digest per completed artifact)
 - `get_latest_handoff` (next session start)
 

@@ -109,7 +109,9 @@ describe("artifact_type normalization", () => {
     const existing = fakeRow();
     // First query: SELECT existing row
     mockQuery.mockResolvedValueOnce({ rows: [existing], rowCount: 1 } as never);
-    // Second query: UPDATE RETURNING
+    // Second query: the locked read inside the transaction
+    mockQuery.mockResolvedValueOnce({ rows: [existing], rowCount: 1 } as never);
+    // Third query: UPDATE RETURNING
     mockQuery.mockResolvedValueOnce({ rows: [existing], rowCount: 1 } as never);
 
     await handlers["update_artifact"]({
@@ -117,8 +119,8 @@ describe("artifact_type normalization", () => {
       artifact_type: "CC-Prompt",
     });
 
-    const updateCall = mockQuery.mock.calls[1];
-    const params = updateCall[1] as unknown[];
+    const updateCall = mockQuery.mock.calls.find(([sql]) => /^\s*UPDATE artifacts/.test(sql));
+    const params = updateCall![1] as unknown[];
     // The first param in the UPDATE is artifact_type (only field being set)
     expect(params[0]).toBe("cc-prompt");
   });
