@@ -9,7 +9,6 @@ import {
   SCHEMA_VERSION,
   computeElapsedSeconds,
   computeSameCalendarDay,
-  computeTaskSummary,
   filterByScope,
   formatStoredAtLocal,
   localIsoTimestamp,
@@ -41,7 +40,7 @@ Returns: handoffs [{filename, stored_at, session_label, size_bytes, …}], total
 
 const GET_HANDOFF_DESCRIPTION = `Load one past handoff by filename (from list_handoffs), with the same scope filter and live summaries as get_latest_handoff.
 
-Returns the handoff fields plus task_summary, artifact_summary (recently_completed: since this handoff), elapsed_seconds, same_calendar_day, applied_scope, filtered_fields, other metadata. Errors: NOT_FOUND, PARSE_ERROR.`;
+Returns the handoff fields plus task_summary, task_summary_available, artifact_summary (recently_completed: since this handoff), elapsed_seconds, same_calendar_day, applied_scope, filtered_fields, other metadata. Errors: NOT_FOUND, PARSE_ERROR.`;
 
 // ── Tool Registration ──────────────────────────────────────────────
 
@@ -195,12 +194,11 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
       const scope = args.scope ?? "full";
       const { result: filtered, filteredFields } = filterByScope(handoff, scope);
 
-      // Prefer dynamic (Postgres) summary; fall back to handoff-based counts.
+      // Both summaries come from Postgres and are null when it is unavailable.
       // Sequence to share a single Postgres-availability gate — skip artifact summary on failure.
-      const dynamic = await computeDynamicTaskSummary();
+      const taskSummary = await computeDynamicTaskSummary({ timezone: handoff.timezone });
       const artifactSummary =
-        dynamic !== null ? await computeDynamicArtifactSummary(handoff.stored_at) : null;
-      const taskSummary = dynamic ?? computeTaskSummary(handoff);
+        taskSummary !== null ? await computeDynamicArtifactSummary(handoff.stored_at) : null;
 
       return jsonResponse({
         ...filtered,
@@ -208,6 +206,7 @@ export function registerHandoffNavTools(mcpServer: McpServer): void {
         elapsed_seconds: computeElapsedSeconds(handoff.stored_at),
         same_calendar_day: computeSameCalendarDay(handoff.stored_at, handoff.timezone),
         task_summary: taskSummary,
+        task_summary_available: taskSummary !== null,
         artifact_summary: artifactSummary,
         applied_scope: scope,
         ...(scope !== "full" ? { filtered_fields: filteredFields } : {}),

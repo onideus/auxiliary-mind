@@ -39,7 +39,7 @@ This is not a corporate compliance checkbox — it is an architectural constrain
 
 **Auth:** The server itself is unauthenticated. Auth is delegated externally to [mcp-auth-proxy](https://github.com/sigbit/mcp-auth-proxy) which handles OAuth 2.1 with manual client registration (not DCR — Dynamic Client Registration was evaluated and rejected). The server trusts its network boundary. Never expose the MCP port directly to the internet — use a Cloudflare Tunnel or similar reverse proxy with mcp-auth-proxy in front.
 
-**Graceful degradation:** Each tier degrades independently. If Postgres is down, handoffs still work (file-based). If the embedding server is unreachable, task search falls back to FTS. Migrations are try/catch at startup — failure logs a warning and continues in Tier 1 mode.
+**Graceful degradation:** Each tier degrades independently. If Postgres is down, handoffs still work (file-based), and what the database would have supplied is reported as unknown, never as zero: `task_summary`, `artifact_summary` and `embedding_status.pending_count` are `null` and `task_summary_available` is `false`. If the embedding server is unreachable, task search falls back to FTS. Migrations are try/catch at startup — failure logs a warning and continues in Tier 1 mode.
 
 ## Content Layers
 
@@ -110,7 +110,7 @@ src/
     handoff-nav.ts         # list_handoffs, get_handoff (historical navigation)
     merge.ts               # Pure mergeHandoff function
     tasks.ts               # Task CRUD + search_tasks
-    task-summary.ts        # Server-computed task_summary for handoff responses
+    task-summary.ts        # task_summary for handoff responses, computed from Postgres (null when unavailable)
     artifact-summary.ts    # Server-computed artifact_summary for handoff responses
     notes.ts               # Note CRUD + search_notes + edit_note, append_note,
                            #   supersede_note, get_note_history, prune_note_history

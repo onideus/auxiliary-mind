@@ -34,7 +34,7 @@ Use inferred whenever the user did not confirm the claim: a wrong stated or deci
 Session start:
 1. Call get_latest_handoff before anything else. Read tone_notes and apply them. session_continuity tells you whether the loaded state is live (resume) or history (cold_start).
 2. Before answering about prior work, decisions, people, projects or systems, search. search_context is the primary search (semantic, across all four kinds); search_notes, search_tasks and search_artifacts are keyword searches within one kind and keep working when semantic search is offline. Do not contradict a current note without the user's say-so.
-3. task_summary and artifact_summary are computed live from the database; trust them over task or artifact text inside a handoff.
+3. task_summary and artifact_summary are computed live from the database; trust them over task or artifact text inside a handoff. A null summary means the database could not be read, not that there are no tasks or artifacts.
 
 Read before write:
 - Read the current record before changing it, and pass the precondition the tool offers: expected_version (notes), expected_content_hash (edit_artifact), expected_status (update_task, update_artifact), expected_source (update_handoff).

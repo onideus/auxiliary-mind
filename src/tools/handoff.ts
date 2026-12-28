@@ -11,7 +11,7 @@ import { indexHandoff, getPendingEmbeddingsCount, hasPendingEmbedding, extractHa
 import { isEmbeddingAvailable, getLastEmbeddingSuccess } from "../embeddings/client.js";
 import { extractAndStore } from "../entities/pipeline.js";
 import { appendChangeBestEffort } from "../db/changes.js";
-import { computeDynamicTaskSummary } from "./task-summary.js";
+import { computeDynamicTaskSummary, formatCalendarDate } from "./task-summary.js";
 import { computeDynamicArtifactSummary } from "./artifact-summary.js";
 import { validatePayloadSize, PayloadTooLargeError, LIMITS } from "./validation.js";
 
@@ -113,23 +113,22 @@ export function formatStoredAtLocal(storedAt: string, tz?: string): string | nul
 /**
  * Compute next_step guidance based on handoff state.
  *
- * Accepts an optional taskSummary so the open-task hint can reflect the
- * authoritative Postgres count when available. Handoff task arrays are no
- * longer authoritative (deprecated since schema 1.3) so we only fall back to
- * them when no summary is supplied — historical handoffs are read defensively.
+ * taskSummary is the summary computed from Postgres, or null when it could not
+ * be computed. Null is reported as unavailable, never as zero open tasks. Task
+ * arrays in old handoff files are not task data and are not consulted.
  */
 export function computeNextStep(
   handoff: Handoff,
-  taskSummary?: { open_count: number } | null
+  taskSummary: { open_count: number } | null
 ): string {
   const parts: string[] = [];
 
   parts.push("Before responding on architecture, strategy, or pipeline topics, call search_notes or search_context to check for prior decisions.");
 
-  const openCount =
-    taskSummary?.open_count ?? handoff.tasks?.open?.length ?? 0;
-  if (openCount > 0) {
-    parts.push(`${openCount} open tasks loaded. Check search_tasks before creating new tasks to avoid duplicates.`);
+  if (taskSummary === null) {
+    parts.push("Task data is unavailable right now (database error). Do not report that there are no open tasks; retry, or call list_tasks.");
+  } else if (taskSummary.open_count > 0) {
+    parts.push(`${taskSummary.open_count} open tasks loaded. Check search_tasks before creating new tasks to avoid duplicates.`);
   }
 
   if (handoff.tone_notes) {
@@ -137,19 +136,6 @@ export function computeNextStep(
   }
 
   return parts.join(" ");
-}
-
-/**
- * Compute task_summary from handoff data. Used only as a fallback when
- * Postgres is unavailable — handoff task arrays are deprecated since schema
- * 1.3 and may be missing entirely from new handoffs (counts will be 0).
- */
-export function computeTaskSummary(handoff: Handoff) {
-  return {
-    open_count: (handoff.tasks?.open || []).length,
-    blocked_count: (handoff.tasks?.blocked || []).length,
-    completed_count: (handoff.tasks?.completed || []).length,
-  };
 }
 
 /** Compute elapsed_seconds since stored_at. Returns null if stored_at is missing/unparseable. */
@@ -165,9 +151,9 @@ export function computeSameCalendarDay(storedAt?: string, tz?: string): boolean 
   if (!storedAt) return false;
   const timezone = tz || "UTC";
   try {
-    const storedDate = new Date(storedAt).toLocaleDateString("en-CA", { timeZone: timezone });
-    const nowDate = new Date().toLocaleDateString("en-CA", { timeZone: timezone });
-    return storedDate === nowDate;
+    return (
+      formatCalendarDate(new Date(storedAt), timezone) === formatCalendarDate(new Date(), timezone)
+    );
   } catch {
     return false;
   }
@@ -373,7 +359,7 @@ Call get_latest_handoff first and carry forward what is still true. Keep active_
 
 final=true closes the session: after 15 minutes, get_latest_handoff reports session_continuity 'cold_start'.
 
-Returns: success, filename, stored_at, task_summary, schema_version, session_closed, session_closed_at, next_step.`;
+Returns: success, filename, stored_at, task_summary, task_summary_available, schema_version, session_closed, session_closed_at, next_step.`;
 
 const GET_LATEST_HANDOFF_DESCRIPTION = `Load the latest handoff: the previous session's operational_state, active_context and tone_notes, plus live task and artifact summaries.
 
@@ -383,7 +369,7 @@ CONSEQUENCE OF SKIPPING: you miss open tasks, repeat finished work, or contradic
 
 - session_continuity: 'resume' = state is live; 'cold_start' = closed with final=true 15+ minutes ago, treat as history; 'unknown' = no valid timestamp.
 - same_calendar_day=false: operational_state is from an earlier day; confirm it first.
-- task_summary and artifact_summary are live and authoritative over task or artifact text in the handoff.
+- task_summary and artifact_summary are live and authoritative over task or artifact text in the handoff. A null summary means a database error, not zero items.
 - Read and apply tone_notes before responding.
 - embedding_status.available=false: semantic search is offline; use search_tasks.
 - scope 'work' or 'personal' removes fields, listed in filtered_fields.
@@ -396,7 +382,7 @@ The merge is one level deep. tone_notes, timezone: replaced when given. operatio
 
 final=true closes the session (it may be the only field); a call without it reopens a closed session. tasks is deprecated and a no-op: use create_task / update_task.
 
-Returns: success, filename (the new handoff), patched_fields, stored_at, source_handoff, task_summary, session_closed, session_closed_at, schema_version. HANDOFF_CONFLICT (nothing saved): expected_source is stale; re-read and re-apply.`;
+Returns: success, filename (the new handoff), patched_fields, stored_at, source_handoff, task_summary, task_summary_available, session_closed, session_closed_at, schema_version. HANDOFF_CONFLICT (nothing saved): expected_source is stale; re-read and re-apply.`;
 
 // ── Zod Schemas for update_handoff ──────────────────────────────────
 
@@ -586,12 +572,9 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         );
       }
 
-      // Prefer the authoritative Postgres-derived task_summary; fall back to
-      // the handoff-array counts when Postgres is unavailable. For new
-      // handoffs the array fallback will be 0 (task arrays are stripped) —
-      // tasks live in Postgres now.
-      const dynamicSummary = await computeDynamicTaskSummary();
-      const taskSummary = dynamicSummary ?? computeTaskSummary(handoff);
+      // Computed from Postgres; null when it is unavailable. The handoff file
+      // is already written by now, so an outage does not fail the call.
+      const taskSummary = await computeDynamicTaskSummary({ timezone: handoff.timezone });
 
       return {
         content: [
@@ -602,6 +585,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
               stored_at: storedAt,
               filename,
               task_summary: taskSummary,
+              task_summary_available: taskSummary !== null,
               schema_version: SCHEMA_VERSION,
               session_closed: sessionClosed,
               session_closed_at: sessionClosed ? storedAt : null,
@@ -669,14 +653,13 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         pending_count: await getPendingEmbeddingsCount(),
       };
 
-      // Prefer enriched task summary from Postgres; fall back to handoff-array counts when unavailable.
+      // Both summaries come from Postgres and are null when it is unavailable.
       // Sequence the artifact summary after the task summary so a single Postgres-availability check
       // gates both queries — if the first call fails (Postgres down), we skip the second to keep
       // get_latest_handoff fast under graceful degradation.
-      const dynamicSummary = await computeDynamicTaskSummary();
+      const taskSummary = await computeDynamicTaskSummary({ timezone: handoff.timezone });
       const artifactSummary =
-        dynamicSummary !== null ? await computeDynamicArtifactSummary(handoff.stored_at) : null;
-      const taskSummary = dynamicSummary ?? computeTaskSummary(handoff);
+        taskSummary !== null ? await computeDynamicArtifactSummary(handoff.stored_at) : null;
 
       // Session continuity signal — read straight from the stored markers so
       // the answer is the same whether scope is full/work/personal. Stale
@@ -697,6 +680,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
               elapsed_seconds: computeElapsedSeconds(handoff.stored_at),
               same_calendar_day: computeSameCalendarDay(handoff.stored_at, handoff.timezone),
               task_summary: taskSummary,
+              task_summary_available: taskSummary !== null,
               artifact_summary: artifactSummary,
               applied_scope: scope,
               ...(scope !== "full" ? { filtered_fields: filteredFields } : {}),
@@ -941,10 +925,9 @@ export function registerHandoffTools(mcpServer: McpServer): void {
         );
       }
 
-      // task_summary on update_handoff response reflects authoritative
-      // Postgres state, not the legacy handoff arrays (now stripped).
-      const dynamicSummary = await computeDynamicTaskSummary();
-      const taskSummary = dynamicSummary ?? computeTaskSummary(merged);
+      // Computed from Postgres, for the timezone of the merged handoff; null
+      // when Postgres is unavailable.
+      const taskSummary = await computeDynamicTaskSummary({ timezone: merged.timezone });
 
       return {
         content: [
@@ -957,6 +940,7 @@ export function registerHandoffTools(mcpServer: McpServer): void {
               stored_at: merged.stored_at,
               source_handoff: sourceFilename,
               task_summary: taskSummary,
+              task_summary_available: taskSummary !== null,
               schema_version: SCHEMA_VERSION,
               session_closed: sessionClosed,
               session_closed_at: sessionClosed ? newStoredAt : null,

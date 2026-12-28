@@ -18,6 +18,10 @@ const BASE_URL = `http://localhost:${TEST_PORT}`;
 const TEST_DATA_DIR = join(process.cwd(), "data", "test");
 let serverProcess: ChildProcess;
 
+/** What next_step says when the task summary could not be computed. */
+const TASK_DATA_UNAVAILABLE =
+  "Task data is unavailable right now (database error). Do not report that there are no open tasks; retry, or call list_tasks.";
+
 /** Wait for the server to be accepting connections */
 async function waitForServer(url: string, timeoutMs = 30_000): Promise<void> {
   const start = Date.now();
@@ -650,12 +654,10 @@ describe("MCP Tools", () => {
       expect(second.source_handoff).toBe(first.filename);
     });
 
-    it("returns task_summary shape in response", async () => {
-      // Schema 1.3: task_summary is authoritative (Postgres-backed) and
-      // shares only the count contract across the dynamic and fallback
-      // paths. Counts come from Postgres when available, otherwise from
-      // the handoff arrays — which are stripped on storage, so the
-      // fallback path returns zeros for new handoffs.
+    it("succeeds and returns a null task_summary when the database is unavailable", async () => {
+      // task_summary is computed from Postgres, which this suite runs
+      // without. The handoff is still stored; the summary is unknown, which
+      // is null and not zero counts.
       await storeAndVerify({ tone_notes: "task_summary shape baseline" });
 
       const patchRes = await mcpPost(
@@ -666,10 +668,9 @@ describe("MCP Tools", () => {
       );
       const patchData = (await parseSseResponse(patchRes)) as any;
       const patchResult = JSON.parse(patchData.result.content[0].text);
-      expect(patchResult.task_summary).toBeDefined();
-      expect(typeof patchResult.task_summary.open_count).toBe("number");
-      expect(typeof patchResult.task_summary.blocked_count).toBe("number");
-      expect(typeof patchResult.task_summary.completed_count).toBe("number");
+      expect(patchResult.success).toBe(true);
+      expect(patchResult.task_summary).toBeNull();
+      expect(patchResult.task_summary_available).toBe(false);
     });
   });
 
@@ -703,12 +704,9 @@ describe("MCP Tools", () => {
       expect(retrieved.same_calendar_day).toBe(true);
     });
 
-    it("task_summary exposes numeric counts (shape is stable across fallback and dynamic sources)", async () => {
-      // task_summary shape contract: {open_count, blocked_count, completed_count}.
-      // When Postgres is available it is enriched with item arrays; the
-      // numeric count fields stay present across both paths. Task arrays in
-      // the payload are stripped server-side (schema 1.3) but the response
-      // shape is unaffected.
+    it("task_summary is null, and next_step says so, when the database is unavailable", async () => {
+      // This suite runs without Postgres, so the task counts are unknown.
+      // They must not be reported as zero.
       await storeAndVerify({ tone_notes: "task_summary shape test" });
 
       const getRes = await mcpPost(
@@ -716,10 +714,9 @@ describe("MCP Tools", () => {
       );
       const getData = (await parseSseResponse(getRes)) as any;
       const retrieved = JSON.parse(getData.result.content[0].text);
-      expect(retrieved.task_summary).toBeDefined();
-      expect(typeof retrieved.task_summary.open_count).toBe("number");
-      expect(typeof retrieved.task_summary.blocked_count).toBe("number");
-      expect(typeof retrieved.task_summary.completed_count).toBe("number");
+      expect(retrieved.task_summary).toBeNull();
+      expect(retrieved.task_summary_available).toBe(false);
+      expect(retrieved.next_step).toContain(TASK_DATA_UNAVAILABLE);
     });
 
     it("applied_scope matches requested scope", async () => {
@@ -779,10 +776,9 @@ describe("MCP Tools", () => {
         retrieved.embedding_status.last_success === null ||
           typeof retrieved.embedding_status.last_success === "string"
       ).toBe(true);
-      expect(typeof retrieved.embedding_status.pending_count).toBe("number");
-      // pending_count is non-negative; actual value depends on prior test state
-      // (0 when Postgres/table absent, possibly >0 in CI where earlier suites queued items).
-      expect(retrieved.embedding_status.pending_count).toBeGreaterThanOrEqual(0);
+      // The queue is a Postgres table and this suite runs without Postgres, so
+      // its length is unknown: null, not 0.
+      expect(retrieved.embedding_status.pending_count).toBeNull();
     });
   });
 
@@ -840,14 +836,11 @@ describe("MCP Tools", () => {
       expect(result.filename).toBeDefined();
       expect(typeof result.filename).toBe("string");
       expect(result.filename).toMatch(/\.json$/);
-      // task_summary shape is stable regardless of source (Postgres dynamic
-      // vs. handoff-array fallback). With Postgres unavailable in this
-      // suite, the fallback returns zeros because task arrays are stripped
-      // before storage (schema 1.3).
-      expect(result.task_summary).toBeDefined();
-      expect(typeof result.task_summary.open_count).toBe("number");
-      expect(typeof result.task_summary.blocked_count).toBe("number");
-      expect(typeof result.task_summary.completed_count).toBe("number");
+      // task_summary is present but null: this suite runs without Postgres,
+      // so the task counts are unknown.
+      expect(result.task_summary).toBeNull();
+      expect(result.task_summary_available).toBe(false);
+      expect(result.next_step).toContain(TASK_DATA_UNAVAILABLE);
       expect(result.schema_version).toBe("1.3");
     });
 
