@@ -9,8 +9,14 @@ import { getClient, query } from "./client.js";
  *
  * Every mutation to a synchronised entity (tasks, notes, artifacts, handoffs)
  * must record exactly one row in the `changes` table in the SAME transaction
- * as the mutation itself — that atomicity is what makes the pull-side cursor
- * safe. The `seq` bigserial is authoritative; `changed_at` is display-only.
+ * as the mutation itself, through `appendChange`. The `seq` bigserial is the
+ * cursor; `changed_at` is display-only.
+ *
+ * A number is handed out at the insert, not at the commit, so 101 can become
+ * visible before 100. `appendChange` and `readChangesAfter` work together so
+ * that a cursor still never passes a row that is not there yet: a writer
+ * announces itself before it takes a number, and a pull stops short of every
+ * writer that has not finished.
  *
  * Postgres-persisted primitives (tasks, notes, artifacts) use `withTransaction`
  * so the entity write and the change-log INSERT share one BEGIN/COMMIT.
@@ -22,10 +28,39 @@ import { getClient, query } from "./client.js";
 export type ChangeOp = "insert" | "update" | "delete";
 export type EntityType = "task" | "note" | "artifact" | "handoff";
 
+/** One row of the change log. `seq` is a bigint, passed on as text. */
+export interface ChangeRow {
+  seq: string;
+  entity_type: string;
+  entity_id: string;
+  op: string;
+  changed_at: string;
+}
+
+/**
+ * First key of the advisory locks with which writers of the change log
+ * announce themselves; the second key is a change number. (7013001 is the lock
+ * of the note lifecycle.)
+ */
+export const CHANGE_LOG_LOCK = 7013002;
+
+/** The highest change number handed out so far, 0 when there is none. */
+const HIGHEST_SEQ_SQL = "CASE WHEN is_called THEN last_value ELSE 0 END";
+
 /**
  * Append a single change-log row using the caller-provided client. MUST be
  * called from within an active transaction so a rollback undoes the log row
  * alongside the mutation.
+ *
+ * Before it takes a number it announces the highest one handed out so far, as
+ * a statement of its own: `readChangesAfter` returns nothing above it until
+ * this transaction has ended. The lock is shared and nobody takes it
+ * exclusively, so nobody waits for it. Postgres drops it at commit or
+ * rollback, after the rows have become visible.
+ *
+ * Every call takes one lock, and the lock table of Postgres is limited: with
+ * default settings, some ten thousand calls in one transaction fill it and the
+ * write fails. A bulk writer must split its work over several transactions.
  */
 export async function appendChange(
   client: PoolClient,
@@ -33,6 +68,11 @@ export async function appendChange(
   entityId: string,
   op: ChangeOp
 ): Promise<{ seq: string; changed_at: string }> {
+  await client.query(
+    `SELECT pg_advisory_xact_lock_shared($1::int, (${HIGHEST_SEQ_SQL})::int)
+       FROM changes_seq_seq`,
+    [CHANGE_LOG_LOCK]
+  );
   const res = await client.query<{ seq: string; changed_at: string }>(
     `INSERT INTO changes (entity_type, entity_id, op)
      VALUES ($1, $2, $3)
@@ -40,6 +80,74 @@ export async function appendChange(
     [entityType, entityId, op]
   );
   return res.rows[0];
+}
+
+const LONG_HOLD_MS = 60_000;
+
+/** The number at which pulls are held back, since when, and whether that was logged. */
+let hold: { seq: string; since: number; logged: boolean } | null = null;
+
+/**
+ * Log once when a writer stays open for a minute or more: it holds back the
+ * later changes for every client, and nothing else shows it.
+ */
+function watchHold(seq: string | null): void {
+  if (seq === null) {
+    hold = null;
+  } else if (hold?.seq !== seq) {
+    hold = { seq, since: Date.now(), logged: false };
+  } else if (!hold.logged && Date.now() - hold.since >= LONG_HOLD_MS) {
+    hold.logged = true;
+    console.warn(
+      `[changes] Sync clients get no change after ${seq}: a database transaction has been open for a minute or more. ` +
+        `How to find it: "Sync foundation" in CLAUDE.md.`
+    );
+  }
+}
+
+/**
+ * The changes after `cursor`, in the order of their numbers, without passing a
+ * number whose writer has not finished. Rows that are held back come with a
+ * later call.
+ *
+ * Three queries, each with its own snapshot. Do not reorder or combine them,
+ * and do not run them in one transaction. A number not above the result of the
+ * first was handed out before the second ran, and its writer had announced
+ * itself before that. So at the second query that writer has either finished,
+ * and the third sees its row, or still holds a lock below its number, and the
+ * limit leaves the row out.
+ *
+ * A filter on `pg_snapshot_xmin` would not do: a transaction can get its id
+ * early and its number late, so a finished row can lie above an open one.
+ */
+export async function readChangesAfter(cursor: string, limit: number): Promise<ChangeRow[]> {
+  const highest = await query<{ seq: string }>(
+    `SELECT (${HIGHEST_SEQ_SQL})::text AS seq FROM changes_seq_seq`
+  );
+  const announced = await query<{ seq: string | null }>(
+    `SELECT min(objid::bigint)::text AS seq
+       FROM pg_locks
+      WHERE locktype = 'advisory'
+        AND objsubid = 2
+        AND granted
+        AND classid = $1::int::oid
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+    [CHANGE_LOG_LOCK]
+  );
+  watchHold(announced.rows[0].seq);
+  // LEAST ignores the NULL of "no writer is active". Sort by `changes.seq`: a
+  // bare `seq` is the output column, which is text, and 1000 would come before
+  // 999.
+  const rows = await query<ChangeRow>(
+    `SELECT seq::text, entity_type, entity_id, op, changed_at
+       FROM changes
+      WHERE seq > $1::bigint
+        AND seq <= LEAST($2::bigint, $3::bigint)
+      ORDER BY changes.seq ASC
+      LIMIT $4`,
+    [cursor, highest.rows[0].seq, announced.rows[0].seq, limit]
+  );
+  return rows.rows;
 }
 
 /**

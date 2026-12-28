@@ -233,6 +233,9 @@ src/
                            #   conditional-UPDATE race, update_handoff conflict,
                            #   GET /sync/content/:content_hash content-on-demand
                            #   (Postgres-gated)
+    sync-order.test.ts     # Integration: GET /sync/changes delivers every change exactly once:
+                           #   text-vs-number order, overlapping writes, writes in the
+                           #   middle of a pull (in process, Postgres-gated)
     export-import.test.ts  # Integration: full export → wipe → import round-trip
                            #   across every managed table + handoff file tree;
                            #   also covers non-empty-refusal, --dry-run, --force,
@@ -322,7 +325,7 @@ Migrations live in `src/db/migrations/` as numbered `.sql` files. The runner (`s
 - `valid_until` must carry an explicit offset (`Z` or `±hh:mm`) on both paths (`parseIsoWithOffset`); offset-less values are rejected because JS and Postgres would read them as different instants.
 - Lifecycle state lives in `notes`, never in `embeddings.metadata` (the sync path cannot refresh it). Search-time lifecycle filtering uses a hashed `IN (subquery)` on `notes` — never a join inside the vector CTE (see "Cross-Layer Search").
 - `NOTE_HISTORY_MAX_VERSIONS` (default 0 = unlimited) trims history after each versioned write; `prune_note_history` is the per-note manual control and the only way to remove content edited out of a note. It writes no change-log row (the note row does not change).
-- **Data migrations that `UPDATE notes` fire the trigger too:** every touched row gets a version bump and a history row (`changed_via = 'sql'`) but no change-log row, so paired sync clients would hit `VERSION_CONFLICT` with no pull signal. A bulk data migration must either `ALTER TABLE notes DISABLE TRIGGER notes_version_history` for its duration (and say so), or append `changes` rows for the rows it touched.
+- **Data migrations that `UPDATE notes` fire the trigger too:** every touched row gets a version bump and a history row (`changed_via = 'sql'`) but no change-log row, so paired sync clients would hit `VERSION_CONFLICT` with no pull signal. A bulk data migration must either `ALTER TABLE notes DISABLE TRIGGER notes_version_history` for its duration (and say so), or append `changes` rows for the rows it touched (with a direct `INSERT`, while no other server process is running; see "Sync foundation").
 - Note ids are UUID text and Postgres returns them lowercase; `src/notes/store.ts` compares ids case-insensitively, and the sync push handler lowercases every pushed UUID `entity_id` (all entity types, plus `payload.superseded_by` on supersede) before anything else, so the change log, `sync_op_log`, the result `entity_id`, `relinked` and snapshot keys always agree; `op_uuid` is echoed exactly as sent.
 
 ## Sync foundation (Phase 1a)
@@ -336,7 +339,17 @@ The `/sync/*` HTTP endpoints are NOT MCP tools. The iOS Phase 1a client can't pa
 
 **Protocol invariants (see design-doc §3–§4):**
 - `seq` (BIGSERIAL) is the authoritative cursor. `changed_at` is display-only — never make sync decisions from timestamps.
-- **Known gap-under-concurrent-commits window in `seq`.** BIGSERIAL numbers are handed out at INSERT time, not at COMMIT time. If tx A gets `seq=100` then tx B gets `seq=101` and B commits first, a puller can observe `seq=101` and record `next_cursor=101` before A commits — then when A finally commits, `seq=100` becomes visible below the cursor and is missed. Change-log transactions are short (single INSERT + `appendChange` inside the entity mutation), so the window is narrow. The design tolerates this: sync ops are at-least-once, snapshot application on the client is idempotent, and pushes dedupe on `op_uuid`, so a puller that later re-sees a "missed" row through a broader range simply upserts the current snapshot with no ill effect. iOS/other pullers must NOT, however, treat cursor progression as strict-total-order (e.g. cross-entity causal ordering derived from `seq`). If strict ordering ever becomes a hard requirement (e.g. server-side rollup), swap the pull query to filter on `pg_snapshot_xmin(pg_current_snapshot())` as a low-water-mark rather than raising the naive `MAX(seq)`.
+- **A pull never passes a change that is not committed yet.** BIGSERIAL numbers are handed out at INSERT time, not at COMMIT time, so 101 can become visible before 100. `appendChange` therefore announces the highest number handed out so far with a shared advisory lock (`CHANGE_LOG_LOCK`, 7013002) before it takes its own, and `readChangesAfter` returns nothing above the lowest announced number. Held-back rows come with a later pull; nobody waits, because the lock is never taken exclusively. The three queries of `readChangesAfter` must stay in their order, each with its own snapshot; its comment says why, and why a `pg_snapshot_xmin` filter would lose rows. A transaction that has appended and stays open holds back every later change until it ends, so keep these transactions short.
+- **When sync clients get no new changes although pushes are applied, look for a writer that never finished.** Nothing in the server ends such a transaction; `readChangesAfter` logs one `[changes]` warning when clients keep pulling and the same number holds them back for a minute. This query finds it:
+  ```sql
+  SELECT a.pid, a.client_addr, a.state, a.xact_start
+    FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+   WHERE l.locktype = 'advisory' AND l.classid = 7013002 AND a.datname = current_database()
+   ORDER BY a.xact_start;
+  ```
+  Ending that session (`SELECT pg_terminate_backend(<pid>)`) or its process releases the held-back rows with the next pull; the open write is lost. A server process that is still alive exits when its session is ended this way and has to be started again. For the same reason, do not set `idle_in_transaction_session_timeout` on the pool.
+- **Every writer of `changes` goes through `appendChange`.** A direct `INSERT` does not announce itself, and clients can skip its row. Two exceptions write the table directly: `npm run import` and data migrations. No server process may be writing meanwhile, so stop every one of them before an import, and before starting a version with such a migration. Do not call `appendChange` thousands of times in one transaction: each call takes one lock, and the lock table of Postgres is limited.
+- **Numbers do not give an order across records.** iOS and other pullers must not derive a causal order between entities from `seq`. They take their cursor from `next_cursor` only, never from the `seq` of a push result.
 - Change-log inserts happen in the SAME transaction as the entity mutation for tasks/notes/artifacts. Handoff appends are fire-and-forget so the file-mode graceful-degradation path stays working under Postgres outage; server startup runs `backfillHandoffChanges` to reconcile any handoff files that landed on disk while Postgres was down so pullers eventually see them.
 - `/sync/push` dedupe claim and the entity mutation share ONE transaction. On precondition conflict the transaction rolls back — the sync_op_log claim disappears with it, so a subsequent retry with a fresh precondition isn't spuriously deduped. Never rely on a compensating DELETE after the claim commits.
 - Individual push ops process independently; a rejected precondition (stale or malformed) never poisons the batch.

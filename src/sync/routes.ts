@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import { config } from "../config.js";
 import { query } from "../db/client.js";
-import { withTransaction, appendChange } from "../db/changes.js";
+import { withTransaction, appendChange, readChangesAfter } from "../db/changes.js";
 import type { EntityType } from "../db/changes.js";
 import {
   PROVENANCE_VALUES,
@@ -31,6 +31,11 @@ import { HANDOFFS_DIR } from "../tools/handoff.js";
  * Semantics:
  *   - `seq` (BIGSERIAL) is the authoritative cursor. `changed_at` is display
  *     only — never make sync decisions from timestamps.
+ *   - A client that follows `next_cursor` receives every committed change. A
+ *     change whose turn has not come, because a write with a lower number is
+ *     still open, arrives with a later pull (see `readChangesAfter`).
+ *   - A client takes its cursor only from `next_cursor`, never from the `seq`
+ *     of a push result: changes of others may lie below that number.
  *   - Snapshot application on GET /sync/changes MUST be idempotent. Pulling
  *     the same range twice must produce the same end state on the client.
  *   - POST /sync/push rejects individual stale ops, never batch-fails. A
@@ -143,14 +148,6 @@ const SNAPSHOT_LOADERS: Record<
   artifact: loadArtifactSnapshot,
   handoff: loadHandoffSnapshot,
 };
-
-interface ChangeRow {
-  seq: string;
-  entity_type: string;
-  entity_id: string;
-  op: string;
-  changed_at: string;
-}
 
 // ── Push handlers ────────────────────────────────────────────────────
 
@@ -1055,20 +1052,11 @@ export function registerSyncRoutes(app: Hono): void {
     // client replays with the same cursor (idempotent). Snapshot loading
     // happens per unique (entity_type, entity_id) so a single entity that
     // changed N times in the window only re-materialises once.
-    // Sort by `changes.seq`: a bare `seq` is the output column, which is text,
-    // and 1000 would come before 999.
-    const changesRes = await query<ChangeRow>(
-      `SELECT seq::text, entity_type, entity_id, op, changed_at
-       FROM changes
-       WHERE seq > $1::bigint
-       ORDER BY changes.seq ASC
-       LIMIT $2`,
-      [cursor, limit]
-    );
+    const rows = await readChangesAfter(cursor, limit);
 
     const snapshots: Record<string, Record<string, unknown> | null> = {};
     const uniq = new Map<string, { type: EntityType; id: string }>();
-    for (const row of changesRes.rows) {
+    for (const row of rows) {
       const key = `${row.entity_type}:${row.entity_id}`;
       if (!uniq.has(key)) {
         uniq.set(key, { type: row.entity_type as EntityType, id: row.entity_id });
@@ -1090,13 +1078,13 @@ export function registerSyncRoutes(app: Hono): void {
       }
     }
 
-    const nextCursor = changesRes.rows.length > 0
-      ? changesRes.rows[changesRes.rows.length - 1].seq
+    const nextCursor = rows.length > 0
+      ? rows[rows.length - 1].seq
       : cursor;
-    const hasMore = changesRes.rows.length === limit;
+    const hasMore = rows.length === limit;
 
     return c.json({
-      changes: changesRes.rows.map((r) => ({
+      changes: rows.map((r) => ({
         seq: r.seq,
         entity_type: r.entity_type,
         entity_id: r.entity_id,
