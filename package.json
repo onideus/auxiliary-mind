@@ -19,7 +19,8 @@
     "rehydrate-handoffs": "tsx scripts/rehydrate-handoffs.ts",
     "export": "tsx scripts/export.ts",
     "import": "tsx scripts/import.ts",
-    "reindex": "tsx scripts/reindex.ts"
+    "reindex": "tsx scripts/reindex.ts",
+    "eval": "tsx scripts/eval.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",
