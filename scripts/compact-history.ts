@@ -4,10 +4,12 @@
  * except the most recent one. Safe to re-run; the compaction function is
  * idempotent.
  *
- * Skips handoffs whose embedding is still queued in pending_embeddings —
- * compacting those before they're indexed would make their content
- * unsearchable. They'll be compacted naturally on the next create_handoff
- * after the queue drains.
+ * Skips handoffs whose embedding is still queued in pending_embeddings, and
+ * handoffs whose text is not completely in the index: compacting those
+ * before they're indexed would make their content unsearchable. The server
+ * works on its queue, and queues the unindexed files at its next start. Run
+ * this again after that: create_handoff only looks at the handoff right before
+ * the new one, so it does not come back to a file that was skipped.
  *
  * Honours COMPACTION_MODE:
  *   off       Refuses to run. The deployment has opted out of rewriting
@@ -29,7 +31,11 @@ import { join } from "node:path";
 import { config } from "../src/config.js";
 import { writeHandoffInPlace, archiveHandoff, ARCHIVE_DIRNAME } from "../src/storage/json-store.js";
 import { compactHandoff, COMPACTED_FLAG } from "../src/tools/compaction.js";
-import { hasPendingEmbedding } from "../src/embeddings/indexer.js";
+import {
+  extractHandoffText,
+  hasPendingEmbedding,
+  isHandoffIndexed,
+} from "../src/embeddings/indexer.js";
 import type { Handoff } from "../src/storage/schemas.js";
 
 interface Summary {
@@ -117,6 +123,19 @@ async function main(): Promise<void> {
       if (pending) {
         summary.skipped_pending++;
         console.log(`[compact-history] Skipped ${filename}: embedding pending`);
+        continue;
+      }
+      // Checked after the queue: the server writes the index rows and removes
+      // the queue row in one commit.
+      if (
+        extractHandoffText(handoff as Record<string, unknown>).trim() &&
+        !(await isHandoffIndexed(filename))
+      ) {
+        summary.skipped_pending++;
+        console.log(
+          `[compact-history] Skipped ${filename}: not completely in the search index and not queued; ` +
+            "the server queues it at its next start"
+        );
         continue;
       }
 

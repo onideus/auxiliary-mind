@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-// Mock db/client and embeddings/indexer before importing the module under test
+// Mock db/client and the embedding modules before importing the module under test
 vi.mock("../db/client.js", () => ({
   query: vi.fn(),
 }));
@@ -24,6 +24,12 @@ vi.mock("../db/changes.js", async () => {
 
 vi.mock("../embeddings/indexer.js", () => ({
   indexArtifact: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("../embeddings/queue.js", () => ({
+  enqueueEmbeddingInTx: vi.fn().mockResolvedValue(undefined),
+  removeFromIndexInTx: vi.fn().mockResolvedValue(undefined),
+  processQueued: vi.fn().mockResolvedValue(undefined),
 }));
 
 import { query } from "../db/client.js";

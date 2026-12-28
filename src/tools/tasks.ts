@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
-import { indexTask } from "../embeddings/indexer.js";
+import { enqueueEmbeddingInTx, processQueued } from "../embeddings/queue.js";
 import { validateStringLength, PayloadTooLargeError, LIMITS } from "./validation.js";
 
 // ── Types ────────────────────────────────────────────────────────
@@ -164,11 +164,11 @@ export function registerTaskTools(mcpServer: McpServer): void {
             ]
           );
           const row = result.rows[0];
+          await enqueueEmbeddingInTx(client, "task", row.id);
           await appendChange(client, "task", row.id, "insert");
           return row;
         });
-        indexTask(newTask.id, newTask.title, newTask.context, newTask.scope, newTask.tags, newTask.status, newTask.created_at)
-          .catch(err => console.warn("[create_task] Background indexing failed:", (err as Error).message));
+        void processQueued("task", newTask.id);
         return jsonResponse(formatTask(newTask));
       } catch (err) {
         return errorResponse((err as Error).message, "DB_ERROR");
@@ -449,6 +449,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
           if (upd.rows.length === 0) {
             return null;
           }
+          await enqueueEmbeddingInTx(client, "task", upd.rows[0].id);
           await appendChange(client, "task", args.id, "update");
           return upd.rows[0];
         });
@@ -470,8 +471,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
           });
         }
 
-        indexTask(row.id, row.title, row.context, row.scope, row.tags, row.status, row.created_at)
-          .catch(err => console.warn("[update_task] Background indexing failed:", (err as Error).message));
+        void processQueued("task", row.id);
         return jsonResponse(formatTask(row));
       } catch (err) {
         return errorResponse((err as Error).message, "DB_ERROR");

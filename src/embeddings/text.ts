@@ -1,5 +1,6 @@
 /**
- * Pure text extraction and chunking utilities.
+ * Pure text extraction and chunking utilities, and what each kind of item puts
+ * into the search index.
  * No database or embedding client dependencies — safe for unit testing.
  */
 
@@ -159,4 +160,119 @@ export function chunkText(text: string): string[] {
   }
 
   return chunks;
+}
+
+// ── Index entries ─────────────────────────────────────────────
+//
+// One function per content type: what goes into the `embeddings` table for an
+// item. The bulk reindex (indexer.ts) and the queue worker (queue.ts) both use
+// these, so an item gets the same text and metadata whichever one indexes it.
+
+/** One row of the `embeddings` table, before it is embedded. */
+export interface IndexEntry {
+  contentId: string;
+  text: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface TaskSource {
+  id: string;
+  title: string;
+  context: string | null;
+  scope: string;
+  tags: string[];
+  status: string;
+  created_at?: Date | string | null;
+}
+
+export interface NoteSource {
+  title: string;
+  content: string;
+  domain?: string | null;
+  tags?: string[] | null;
+  scope?: string;
+  created_at?: string;
+}
+
+export interface ArtifactSource {
+  title: string;
+  content: string | null;
+  artifact_type: string;
+  tags?: string[] | null;
+  status?: string;
+  scope?: string;
+  created_at?: string;
+}
+
+/** A handoff's chunks, in order. Empty when the handoff has no text. */
+export function handoffIndexEntries(
+  filename: string,
+  handoff: Record<string, unknown>
+): IndexEntry[] {
+  const text = extractHandoffText(handoff);
+  if (!text.trim()) return [];
+
+  const ctx = handoff.active_context as Record<string, unknown> | undefined;
+  const chunks = chunkText(text);
+  return chunks.map((chunk, i) => ({
+    contentId: `${filename}#chunk_${i}`,
+    text: chunk,
+    metadata: {
+      stored_at: handoff.stored_at,
+      session: ctx?.session,
+      chunk_index: i,
+      total_chunks: chunks.length,
+      source_file: filename,
+    },
+  }));
+}
+
+export function taskIndexEntry(task: TaskSource): IndexEntry {
+  const metadata: Record<string, unknown> = {
+    scope: task.scope,
+    tags: task.tags,
+    status: task.status,
+  };
+  if (task.created_at) {
+    metadata.created_at =
+      task.created_at instanceof Date ? task.created_at.toISOString() : task.created_at;
+  }
+  return {
+    contentId: task.id,
+    text: [task.title, task.context].filter(Boolean).join("\n"),
+    metadata,
+  };
+}
+
+export function noteIndexEntry(id: string, note: NoteSource): IndexEntry {
+  const tagLine = note.tags?.length ? note.tags.join(", ") : "";
+  const parts = [note.title, note.content, note.domain ?? "", tagLine];
+  return {
+    contentId: id,
+    text: parts.filter((p) => p && p.trim()).join("\n"),
+    metadata: {
+      note_id: id,
+      domain: note.domain ?? null,
+      tags: note.tags ?? [],
+      scope: note.scope ?? null,
+      created_at: note.created_at ?? null,
+    },
+  };
+}
+
+export function artifactIndexEntry(id: string, artifact: ArtifactSource): IndexEntry {
+  const tagLine = artifact.tags?.length ? artifact.tags.join(", ") : "";
+  const parts = [artifact.title, artifact.content ?? "", artifact.artifact_type, tagLine];
+  return {
+    contentId: id,
+    text: parts.filter((p) => p && p.trim()).join("\n"),
+    metadata: {
+      artifact_id: id,
+      artifact_type: artifact.artifact_type,
+      tags: artifact.tags ?? [],
+      status: artifact.status ?? null,
+      scope: artifact.scope ?? null,
+      created_at: artifact.created_at ?? null,
+    },
+  };
 }

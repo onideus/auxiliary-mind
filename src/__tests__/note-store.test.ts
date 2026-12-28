@@ -440,6 +440,7 @@ describe.skipIf(!pgAvailable)("note store: migration 013 over existing rows", ()
   const updatedAtBefore = new Map<string, string>();
   let preApplied: Array<{ filename: string; applied_at: Date }> = [];
   let firstRunLogs: string[] = [];
+  let allFiles: string[] = [];
   let sql013 = "";
 
   beforeAll(async () => {
@@ -453,10 +454,10 @@ describe.skipIf(!pgAvailable)("note store: migration 013 over existing rows", ()
       )
     `);
 
-    const files = await listMigrationFiles();
-    const idx013 = files.indexOf(MIGRATION_013);
+    allFiles = await listMigrationFiles();
+    const idx013 = allFiles.indexOf(MIGRATION_013);
     expect(idx013).toBeGreaterThan(0);
-    const pre013 = files.slice(0, idx013);
+    const pre013 = allFiles.slice(0, idx013);
     expect(pre013).toHaveLength(12);
     for (const file of pre013) {
       await pool.query(await readFile(join(MIGRATIONS_DIR, file), "utf-8"));
@@ -486,9 +487,10 @@ describe.skipIf(!pgAvailable)("note store: migration 013 over existing rows", ()
     firstRunLogs = await migrateQuietly();
   }, 30_000);
 
-  it("applies only 013 on top of the recorded 001..012", async () => {
+  it("applies only 013 and later on top of the recorded 001..012", async () => {
     const applying = firstRunLogs.filter((l) => l.startsWith("[migrate] Applying:"));
-    expect(applying).toEqual([`[migrate] Applying: ${MIGRATION_013}`]);
+    const from013 = allFiles.slice(allFiles.indexOf(MIGRATION_013));
+    expect(applying).toEqual(from013.map((file) => `[migrate] Applying: ${file}`));
 
     const after = (
       await pool.query<{ filename: string; applied_at: Date }>(
@@ -496,7 +498,7 @@ describe.skipIf(!pgAvailable)("note store: migration 013 over existing rows", ()
       )
     ).rows;
     expect(preApplied).toHaveLength(12);
-    expect(after).toHaveLength(13);
+    expect(after).toHaveLength(allFiles.length);
     expect(after.map((r) => r.filename)).toContain(MIGRATION_013);
     // The previously-recorded rows were not touched.
     for (const pre of preApplied) {
@@ -531,7 +533,7 @@ describe.skipIf(!pgAvailable)("note store: migration 013 over existing rows", ()
     const logs = await migrateQuietly();
     expect(logs.filter((l) => l.startsWith("[migrate] Applying:"))).toEqual([]);
     const count = await query<{ n: string }>("SELECT count(*)::text AS n FROM _migrations");
-    expect(count.rows[0].n).toBe("13");
+    expect(count.rows[0].n).toBe(String(allFiles.length));
   });
 
   it("executing the raw 013 SQL again succeeds and changes nothing", async () => {

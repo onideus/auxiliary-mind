@@ -10,9 +10,11 @@ import { createOllamaProviderFromConfig } from "./entities/providers/ollama.js";
 import { createApiProviderFromConfig } from "./entities/providers/api.js";
 import { ensureDataDir } from "./storage/json-store.js";
 import { runMigrations } from "./db/migrate.js";
+import { startMigrationRetry, type MigrationRetry } from "./db/migration-retry.js";
 import { pool } from "./db/client.js";
 import { backfillHandoffChanges } from "./db/changes.js";
 import { isEmbeddingAvailable } from "./embeddings/client.js";
+import { reconcileIndexQueue, workQueueOnce } from "./embeddings/queue.js";
 import { writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -335,11 +337,14 @@ app.delete("/mcp", async (c) => {
 
 // Initialize and start
 let httpServer: ReturnType<typeof serve>;
+let migrationRetry: MigrationRetry | undefined;
 
 async function main() {
   await ensureDataDir();
+  let migrated = false;
   try {
     await runMigrations();
+    migrated = true;
   } catch (err) {
     console.warn(
       "[startup] Postgres migrations skipped — database not available:",
@@ -395,19 +400,15 @@ async function main() {
     console.warn("[startup] Handoff change-log backfill errored:", (err as Error).message);
   }
 
-  // Drain any pending embeddings queued during a previous TEI outage (best-effort).
-  try {
-    if (await isEmbeddingAvailable()) {
-      const { drainPendingEmbeddings } = await import("./embeddings/indexer.js");
-      const result = await drainPendingEmbeddings();
-      if (result.processed > 0 || result.errors > 0) {
-        console.log(
-          `[startup] Drained pending embeddings: processed=${result.processed}, remaining=${result.remaining}, errors=${result.errors}`
-        );
-      }
-    }
-  } catch (err) {
-    console.warn("[startup] Pending embeddings drain skipped:", (err as Error).message);
+  // Queue what is neither indexed nor queued. Without the migrations there may
+  // be no queue to write to; the retry below does this when they succeed.
+  if (migrated) {
+    await reconcileIndexQueue();
+  } else {
+    migrationRetry = startMigrationRetry(runMigrations, async () => {
+      await reconcileIndexQueue();
+      await workQueueOnce();
+    });
   }
 
   httpServer = serve(
@@ -422,11 +423,16 @@ async function main() {
       );
     }
   );
+
+  // Work on what is queued. Not awaited: a long queue or a slow embedding
+  // server must not delay startup. Never rejects.
+  void workQueueOnce();
 }
 
 // Graceful shutdown — close HTTP server and drain pg pool on container stop
 async function shutdown(signal: string) {
   console.log(`[shutdown] ${signal} received, draining...`);
+  migrationRetry?.stop();
   httpServer?.close();
   await pool.end();
   process.exit(0);

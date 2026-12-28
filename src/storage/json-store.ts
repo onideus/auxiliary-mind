@@ -218,9 +218,15 @@ async function pruneHandoffs(handoffsDir: string, retentionCount: number): Promi
   const toRemove = entries.slice(0, entries.length - retentionCount);
   await Promise.all(toRemove.map((f) => unlink(join(handoffsDir, f))));
 
-  // Clean up orphaned embedding rows for pruned handoff files
+  // Clean up queue and embedding rows for pruned handoff files. The queue row
+  // goes first: a worker that is embedding the file then finds no row and
+  // writes nothing (see removeFromIndexInTx in embeddings/queue.ts).
   try {
     for (const filename of toRemove) {
+      await query(
+        `DELETE FROM pending_embeddings WHERE content_type = 'handoff' AND content_id = $1`,
+        [filename]
+      );
       await query(
         `DELETE FROM embeddings WHERE content_type = 'handoff' AND content_id LIKE $1`,
         [`${filename}%`]

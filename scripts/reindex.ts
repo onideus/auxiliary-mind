@@ -17,15 +17,16 @@
  *      database is touched.
  *   3. Check the database (`SELECT 1`). Unreachable → exit 1, before any
  *      drain or index work.
- *   4. Drain `pending_embeddings` (one batch, oldest first), so items queued
- *      during an outage are not re-processed by the full pass below. The
- *      drain never touches handoff rows from this script, whatever the flags:
- *      they are excluded in its select, so they are neither read nor deleted.
+ *   4. Drain `pending_embeddings` (one batch: the items that failed least often
+ *      first, oldest first among those), so items queued during an outage are
+ *      not re-processed by the full pass below. The drain never touches handoff
+ *      rows from this script, whatever the flags: they are excluded in its
+ *      select, so they are neither read nor deleted.
  *   5. Re-embed the selected types and print the counts.
  *
  * Why the drain skips handoff rows, and why DATA_DIR matters: the drain reads
  * a queued handoff from DATA_DIR/handoffs/<file> and deletes the row when the
- * read fails ("source missing"). This script runs from a checkout, where
+ * file is not there ("source missing"). This script runs from a checkout, where
  * DATA_DIR defaults to ./data (or whatever the checkout's .env says), so a
  * wrong DATA_DIR would delete queued handoff rows — and a queued row is what
  * stops compaction of a handoff that was never embedded. With
@@ -70,6 +71,8 @@
  * and fails every run. Once you have read its last_error and decided it should
  * go, clear it by hand:
  *   DELETE FROM pending_embeddings WHERE content_type = '<type>' AND content_id = '<id>';
+ * As long as the item is not indexed, the row comes back at the next server
+ * start: the server queues every item that is neither indexed nor queued.
  *
  * Environment (must point at the deployment, not at compose-internal names;
  * a checkout's .env is loaded and can set any of these):

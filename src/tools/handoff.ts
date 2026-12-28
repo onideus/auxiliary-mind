@@ -7,7 +7,8 @@ import { read, writeHandoff, writeHandoffInPlace, archiveHandoff, ARCHIVE_DIRNAM
 import type { Handoff } from "../storage/schemas.js";
 import { mergeHandoff } from "./merge.js";
 import { compactHandoff, COMPACTED_FLAG } from "./compaction.js";
-import { indexHandoff, getPendingEmbeddingsCount, hasPendingEmbedding, extractHandoffText } from "../embeddings/indexer.js";
+import { getPendingEmbeddingsCount, hasPendingEmbedding, isHandoffIndexed, extractHandoffText } from "../embeddings/indexer.js";
+import { enqueueHandoffEmbedding, processQueued } from "../embeddings/queue.js";
 import { isEmbeddingAvailable, getLastEmbeddingSuccess } from "../embeddings/client.js";
 import { extractAndStore } from "../entities/pipeline.js";
 import { appendChangeBestEffort } from "../db/changes.js";
@@ -297,8 +298,11 @@ export function filterByScope(
  *             chunks in the embeddings index.
  *
  * Skips handoffs that are already compacted (nothing left to save — archiving
- * a gutted file as though it were the original would be a lie) or that still
- * have pending embeddings (content hasn't been indexed yet).
+ * a gutted file as though it were the original would be a lie), that still
+ * have pending embeddings (content hasn't been indexed yet), or that have text
+ * that is not completely in the index. The last kind was saved while the
+ * database was down, or a bulk reindex of it was interrupted: it is queued here
+ * and left alone.
  *
  * Exported for tests; create_handoff is the only production caller.
  */
@@ -318,6 +322,20 @@ export async function compactPreviousHandoff(previousFilename: string | null): P
     if (pending) {
       console.log(
         `[compaction] mode=${mode} Skipped ${previousFilename}: embedding still pending`
+      );
+      return;
+    }
+
+    // Not queued does not mean indexed. Keep this check after the one above: a
+    // worker writes the index rows and removes the queue row in one commit, so
+    // a file that has just left the queue is found here.
+    if (
+      extractHandoffText(previous as Record<string, unknown>).trim() &&
+      !(await isHandoffIndexed(previousFilename))
+    ) {
+      await enqueueHandoffEmbedding(previousFilename);
+      console.log(
+        `[compaction] mode=${mode} Skipped ${previousFilename}: not in the search index yet`
       );
       return;
     }
@@ -543,6 +561,10 @@ export function registerHandoffTools(mcpServer: McpServer): void {
 
       const filename = await writeHandoff(handoff);
 
+      // Queue the file for indexing. Never rejects; awaited below, together
+      // with the task summary, so that an outage costs one connection timeout.
+      const queued = enqueueHandoffEmbedding(filename);
+
       // Append to the sync change log — fire-and-forget so a Postgres outage
       // never blocks the file-mode handoff path (Tier-1 graceful degradation).
       // If the DB is down, the change row is dropped here; server startup runs
@@ -550,11 +572,6 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       // with the changes table so pullers eventually see them.
       appendChangeBestEffort("handoff", filename, "insert").catch((err) =>
         console.warn("[create_handoff] change-log append failed:", (err as Error).message)
-      );
-
-      // Fire-and-forget background indexing — MUST NOT block or fail the handoff
-      indexHandoff(filename, handoff).catch(err =>
-        console.warn("[create_handoff] Background indexing failed:", (err as Error).message)
       );
 
       // Fire-and-forget entity extraction
@@ -574,7 +591,13 @@ export function registerHandoffTools(mcpServer: McpServer): void {
 
       // Computed from Postgres; null when it is unavailable. The handoff file
       // is already written by now, so an outage does not fail the call.
-      const taskSummary = await computeDynamicTaskSummary({ timezone: handoff.timezone });
+      const [taskSummary, isQueued] = await Promise.all([
+        computeDynamicTaskSummary({ timezone: handoff.timezone }),
+        queued,
+      ]);
+
+      // Index in the background — MUST NOT block or fail the handoff
+      if (isQueued) void processQueued("handoff", filename);
 
       return {
         content: [
@@ -906,15 +929,13 @@ export function registerHandoffTools(mcpServer: McpServer): void {
       // Write as new handoff file (append-only)
       const newFilename = await writeHandoff(merged);
 
+      // Queue the file for indexing; awaited below, as in create_handoff.
+      const queued = enqueueHandoffEmbedding(newFilename);
+
       // Append to the sync change log — fire-and-forget so a Postgres outage
       // doesn't break the file-mode handoff path.
       appendChangeBestEffort("handoff", newFilename, "insert").catch((err) =>
         console.warn("[update_handoff] change-log append failed:", (err as Error).message)
-      );
-
-      // Fire-and-forget background indexing
-      indexHandoff(newFilename, merged as Record<string, unknown>).catch(err =>
-        console.warn("[update_handoff] Background indexing failed:", (err as Error).message)
       );
 
       // Fire-and-forget entity extraction
@@ -927,7 +948,13 @@ export function registerHandoffTools(mcpServer: McpServer): void {
 
       // Computed from Postgres, for the timezone of the merged handoff; null
       // when Postgres is unavailable.
-      const taskSummary = await computeDynamicTaskSummary({ timezone: merged.timezone });
+      const [taskSummary, isQueued] = await Promise.all([
+        computeDynamicTaskSummary({ timezone: merged.timezone }),
+        queued,
+      ]);
+
+      // Index in the background
+      if (isQueued) void processQueued("handoff", newFilename);
 
       return {
         content: [

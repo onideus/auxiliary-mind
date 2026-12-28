@@ -164,13 +164,14 @@ src/
   db/
     client.ts              # pg.Pool singleton
     migrate.ts             # Sequential SQL migration runner
+    migration-retry.ts     # Retries failed startup migrations: 1, 2, 4, 8, then every 15 minutes
     seed.ts                # Dev seed script
     seed-entities.ts       # Entity seed loader from deployment-local JSON
     migrations/
       001_tasks.sql        # tasks table, enums, FTS
       002_embeddings.sql   # embeddings table, pgvector HNSW
       003_entities.sql     # entities table
-      004_pending_embeddings.sql  # Dead letter queue for TEI outages
+      004_pending_embeddings.sql  # Queue of items that are not in the search index yet
       005_notes.sql        # notes table
       006_artifacts.sql    # artifacts table
       007_pending_embeddings_expand.sql  # Expand pending queue for notes/artifacts
@@ -181,19 +182,25 @@ src/
       012_sync_content_hash_index.sql  # Functional B-tree on artifacts((metadata->>'content_hash')) for /sync/content/
       013_note_lifecycle.sql  # notes lifecycle/provenance/version columns, note_versions,
                            #   notes_version_history trigger
+      014_pending_embeddings_generation.sql  # pending_embeddings: generation; item_failures and
+                           #   last_attempt_at (reserved, not read yet)
   sync/
     auth.ts                # SyncAuthenticator interface + StaticTokenAuthenticator + middleware
     routes.ts              # GET /sync/changes, POST /sync/push (bearer-token protected)
   embeddings/
     client.ts              # TEI client
-    indexer.ts             # Embedding indexer with pending queue
-    text.ts                # Text extraction and chunking
+    queue.ts               # The pending_embeddings queue: enqueue in the save's transaction, the
+                           #   worker (processQueued), drainQueue, workQueueOnce, startup reconcile
+    indexer.ts             # Bulk reindex (indexAll*) for scripts/reindex.ts; re-exports the drain
+                           #   and the queue readers from queue.ts
+    text.ts                # Text extraction, chunking, and the index text + metadata per item type
   __tests__/
     helpers/
       spawn-server.ts      # spawnServer/stopServer/runScriptSync: cross-platform tsx child processes
       in-memory-tools.ts   # listToolsInMemory / connectInMemory: real createMcpServer() tools/list
                            #   (and instructions) over an SDK in-memory transport (no server
                            #   process, no Postgres)
+      embedding-stub.ts    # EmbeddingStub: local embedding server whose answer is set per text
     server.test.ts         # Integration: server spawn + HTTP
     merge.test.ts          # Unit: mergeHandoff logic
     indexer.test.ts        # Unit: text extraction + chunking
@@ -232,7 +239,11 @@ src/
     task-summary.test.ts   # Integration: dynamic task_summary (Postgres-gated)
     compaction.test.ts     # Integration: handoff compaction
     compaction-modes.test.ts   # Unit: COMPACTION_MODE archive/off/in-place, archive/ vs retention
-    pending-embeddings.test.ts  # Integration: dead letter queue
+    pending-embeddings.test.ts  # Integration: queue table, drain counts (Postgres-gated)
+    index-queue.test.ts    # Integration: from save to index — queue row in the save's transaction,
+                           #   overtaken and failed embeddings, deletes, handoffs and compaction,
+                           #   drain, reconcile, a killed server (Postgres-gated, port 3187)
+    migration-retry.test.ts  # Unit: waits between migration retries, stop (fake timers)
     rerank.test.ts         # Unit: reranker integration
     validation.test.ts     # Unit: input validation
     sync.test.ts           # Integration: change-log atomicity, cursor idempotency,
@@ -269,7 +280,7 @@ The `scripts/` directory contains tooling for one-off operations, data migration
 
 - `audit-compaction.ts` — READ-ONLY blast-radius audit of handoff compaction. Reports how many handoffs are compacted vs intact, when compaction happened (a wall of same-dated compacted files means `compact-history.ts` was run; a trickle means only the per-store path fired), and whether each compacted file’s pre-compaction text is still recoverable from `embeddings.content_text`. Verdicts: RECOVERABLE / LOST (re-indexed after compaction) / NO_ROWS / UNKNOWN (Postgres unreachable). Writes a JSON report to `DATA_DIR/audit/` — a gitignored path; audit output describes real content and must never enter the repo. Exposed as `npm run audit-compaction`.
 - `backfill-content-hashes.ts` — Adds `content_hash` to the `metadata` of existing locked artifacts (`ready`, `executing`, `completed`) that are missing it. Safe to re-run; already-hashed artifacts are skipped. Run once after upgrading from a version prior to the lockable-artifacts feature (PR #85). Run with `npx tsx scripts/backfill-content-hashes.ts`.
-- `compact-history.ts` — Compacts all handoff JSON files except the most recent, reducing file sizes by stripping non-essential keys. Skips handoffs whose embedding is still queued in `pending_embeddings`. Idempotent. Honours `COMPACTION_MODE`: archives each original first under `archive` (the default), and refuses to run under `off`. Exposed as `npm run compact-history`.
+- `compact-history.ts` — Compacts all handoff JSON files except the most recent, reducing file sizes by stripping non-essential keys. Skips handoffs whose embedding is still queued in `pending_embeddings`, and handoffs whose text is not completely in the search index (both counted as skipped; the server queues the second kind at its next start). Idempotent. Honours `COMPACTION_MODE`: archives each original first under `archive` (the default), and refuses to run under `off`. Exposed as `npm run compact-history`.
 - `export.ts` — Produces a single gzipped tarball containing per-table JSONL, the handoff file tree (including the `handoffs/archive/` compaction originals — the only full copy of a compacted handoff), and `manifest.json` (app version, applied migrations, embedding model + dimensions, per-table row counts, handoff schema versions). All table reads and row counts come from ONE `REPEATABLE READ READ ONLY` transaction — `note_versions` is written in the same transaction as every note edit, so per-table snapshots could capture a history row at or above the note's own version and leave a restored note permanently uneditable. Deterministic ordering per table so consecutive exports of an unchanged database diff cleanly — this is what makes a nightly-commit backup pattern work. Embeddings are excluded by default; `--include-embeddings` opts back in. `--out <dir>` overrides the default `<DATA_DIR>/exports/` output location. Exposed as `npm run export`. Table registry is shared with `import.ts` via `scripts/portability/tables.ts`.
 - `import.ts` — Restores an export tarball into a deployment. Verifies destination `_migrations` is at or beyond the manifest (runs the local migration runner if behind); refuses to import into a non-empty database without `--force`; pre-flights row counts and `notes`/`note_versions` consistency (every history row's `note_id` exists and its `version` is below the note's) before any write; loads each JSONL file in a per-table transaction (`SET CONSTRAINTS ALL DEFERRED`, so self-referencing `superseded_by` rows load in id order) with a manifest row-count check before commit; a column absent from a JSONL row is inserted as `DEFAULT` (so a pre-013 tarball restores with `status='active', version=1`); copies handoff files; queues re-embed through `pending_embeddings` when the tarball excluded embeddings or when the manifest's `embedding_model`/`embedding_dimensions` disagree with the destination's current config. `--dry-run` prints the plan without modifying the DB or filesystem. `--force` truncates every managed table (RESTART IDENTITY CASCADE) and clears `DATA_DIR/handoffs` before restoring — except `handoffs/archive/`, which is never cleared; the tarball's archive is merged in without overwriting existing originals. Exposed as `npm run import`. Full restore drill lives in `docs/backup-restore.md`.
 - `portability/` — Shared library for `export.ts` and `import.ts`. `tables.ts` is the single source of truth for which Postgres tables ship in an export, in what column order, sorted by which key, with which per-column type casts on restore. `io.ts` holds JSONL / tar helpers (system `tar` is shelled out to; no Node tar dependency). `manifest.ts` defines the manifest shape.
@@ -287,7 +298,7 @@ The `scripts/` directory contains tooling for one-off operations, data migration
   - **Exit 1** (`success: false` plus a `failures` list in the JSON summary) when:
     - any requested type has `queued + failed > 0` (handoffs: `queued + errors > 0`) — an item queued instead of embedded, a 4xx, a database error or a failed enqueue all count;
     - the drain could not read the queue;
-    - the drain reports `errors - dropped > 0`. Each failed row is printed with `content_type`, `content_id` and last error; a row that keeps failing is cleared by hand with `DELETE FROM pending_embeddings WHERE content_type = … AND content_id = …`, as there is no retry cap;
+    - the drain reports `errors - dropped > 0`. Each failed row is printed with `content_type`, `content_id` and last error; a row that keeps failing is cleared by hand with `DELETE FROM pending_embeddings WHERE content_type = … AND content_id = …`, as there is no retry cap — as long as its item is not indexed, the row comes back at the next server start, because the startup reconcile finds it;
     - a step throws.
 
     Rows the drain dropped because their source no longer exists are warnings, not failures. Usage errors exit 2. Always calls `pool.end()`.
@@ -301,7 +312,7 @@ The `scripts/` directory contains tooling for one-off operations, data migration
 
 **PostgreSQL 16 + pgvector.** Custom Dockerfile is just `FROM pgvector/pgvector:pg16`.
 
-Migrations live in `src/db/migrations/` as numbered `.sql` files. The runner (`src/db/migrate.ts`) creates a `_migrations` tracking table and applies files sequentially. The `npm run build` step copies migration SQL files to `dist/db/migrations/` since `tsc` doesn't copy non-TS files.
+Migrations live in `src/db/migrations/` as numbered `.sql` files. The runner (`src/db/migrate.ts`) creates a `_migrations` tracking table and applies files sequentially. The `npm run build` step replaces `dist/db/migrations/` with a fresh copy of the migration SQL files, since `tsc` doesn't copy non-TS files. When the startup migrations fail, the server keeps serving and retries them (`src/db/migration-retry.ts`), so code must cope with a database that is one migration behind.
 
 **Tables:**
 - `tasks` — UUID PK, title, context, status (enum), scope (enum), priority (enum), tags (text[]), blocked_reason, scheduled/due dates, timestamps. FTS index on title+context. Auto-updated `updated_at` trigger.
@@ -313,12 +324,12 @@ Migrations live in `src/db/migrations/` as numbered `.sql` files. The runner (`s
 - `entity_nodes` — Canonical extracted entities, deduplicated across extraction runs. UNIQUE(canonical_name, entity_type), mention counting, first/last seen timestamps.
 - `entity_relations` — Knowledge graph triples (source → relation_type → target) with confidence, provider attribution, and back-reference to the source content item.
 - `extraction_runs` — One row per extraction invocation: provider, model, status, counts, timing. Enables compare_extraction_runs across providers/models.
-- `pending_embeddings` — Dead letter queue for embeddings that failed during TEI outages. Drained on startup and on the next successful search_context (all rows, handoffs included). `npm run reindex` drains one batch of task, note and artifact rows only — never handoff rows, which it cannot be sure it reads from the deployment's `DATA_DIR` — and fails the run if a drained row fails to embed.
+- `pending_embeddings` — Items whose current text is not in the search index yet (see "Index queue" under Embeddings). One row per item (`content_type`, `content_id` unique), written in the save's transaction and removed only when the index holds that text. `generation` goes up each time the item is queued again; `retry_count` and `last_error` describe failed attempts and are reset by a new save; `item_failures` and `last_attempt_at` (migration 014) are reserved and not read yet. The server works on the queue after each save (that item), at startup and on `search_context` (all rows, handoffs included), items that failed least first, then oldest first. `npm run reindex` drains one batch of task, note and artifact rows only — never handoff rows, which it cannot be sure it reads from the deployment's `DATA_DIR` — and fails the run if a drained row fails to embed.
 - `changes` — Append-only sync change log (see "Sync foundation" below). BIGSERIAL `seq` is the authoritative cursor; `changed_at` is display-only. One row per mutation to tasks/notes/artifacts (same transaction) and to handoffs (fire-and-forget best-effort). Tombstone rows for deletes.
 - `sync_op_log` — Server-side dedupe of client push ops. UNIQUE(op_uuid) so replays return the earlier outcome without re-applying.
 - `_migrations` — filename PK, applied_at timestamp.
 
-**Migration count:** 13 migrations (001 through 013). New migrations must be added as the next numbered file — count what exists before naming.
+**Migration count:** 14 migrations (001 through 014). New migrations must be added as the next numbered file — count what exists before naming.
 
 **Note lifecycle invariants** (design: `docs/design/note-lifecycle.md`):
 - Every note write — MCP tools, `/sync/push`, future tools, raw SQL — is versioned by the `notes_version_history` trigger. Application code never sets `version` and never inserts into `note_versions` directly. Writers identify themselves with `set_config('app.changed_via', <name>, true)` inside the transaction; `src/notes/store.ts` does this.
@@ -338,7 +349,7 @@ The `/sync/*` HTTP endpoints are NOT MCP tools. The iOS Phase 1a client can't pa
 
 **Endpoints (all require `Authorization: Bearer <token>`):**
 - `GET /sync/changes?cursor=N&limit=M` — Returns changes rows after cursor N plus current row snapshots per referenced entity. Snapshot application on the client MUST be idempotent (pulling the same range twice reaches the same end state). Deletes appear as tombstone rows.
-- `POST /sync/push` — Applies a batch of client mutations. Each op has a client-generated `op_uuid` (server dedupes replays), an entity reference, an op kind (`insert` | `update` | `delete`, plus `supersede` for notes only — on a task or artifact it is rejected per op with `UNSUPPORTED_OP`), a payload, and an optional precondition object whose allowed keys are exactly `base_updated_at` (string), `expected_status` (string) and `expected_version` (integer ≥ 1), validated **per op** — an unknown key, a wrong type or `expected_version` < 1 fails only that op (`VALIDATION_ERROR` naming the key), never the batch; `insert` and `delete` accept no preconditions at all. Note ops: payload may carry `provenance` and `valid_until` (ISO with offset); `expected_version` → `VERSION_CONFLICT`, `expected_status` → `STATUS_CONFLICT` (both enforced whenever present), `base_updated_at` → `STALE_BASE` (likewise enforced on task AND artifact `update`, with the same ISO / string-equality comparison); `supersede` carries `payload.superseded_by`; a note `delete` result lists `relinked` predecessors; note `insert`/content `update` enqueue `pending_embeddings` inside the push transaction (no TEI call on the push path). Artifact ops follow the same rules as the MCP tools (`src/artifacts/store.ts`): besides `NOT_FOUND`, `STALE_BASE` and `STATUS_CONFLICT`, an `update` can return the conflicts `INVALID_STATUS_TRANSITION`, `CANNOT_MODIFY_LOCKED_ARTIFACT` (the payload carries `content`, even unchanged, while the row is `ready`, `executing` or `completed`) and `CONTENT_HASH_MISMATCH`, and a `delete` of a row in one of those three statuses returns `CANNOT_MODIFY_LOCKED_ARTIFACT`; each carries `current`. `artifact_type` is trimmed and lowercased, and content stores its hash. Snapshots of notes carry `status` (stored), `superseded_by`, `superseded_at`, `valid_until`, `provenance`, `version` — clients compute `expired` from `valid_until` with their own clock and should use `version` as their edit precondition. Wire details: a conflict may carry `detail` (`{missing: "id" | "superseded_by"}` on a note `NOT_FOUND` — `"superseded_by"` only from `supersede`; `{reason}` on `INVALID_SUCCESSOR`); a note delete result carries `relinked: [{entity_id, snapshot}]`; per-op rejections are `status: "error"` with `error: "<CODE>: <message>"` — `UNSUPPORTED_OP` (supersede on a non-note) and `VALIDATION_ERROR` (bad `valid_until`; malformed or unknown precondition keys; any precondition key on `insert`/`delete`; `expected_version` on anything but note `update`/`supersede`; `base_updated_at` on `supersede`; a blank `artifact_type`; an artifact update that carries `content` and would leave neither content nor pointer) — and, like conflicts, roll the `sync_op_log` claim back so a corrected retry with the same `op_uuid` applies. Stale ops are rejected INDIVIDUALLY — each rejection returns current server state; the batch never fails as a whole. Whole-request body is capped by `SYNC_PUSH_MAX_BYTES` (default 5 MiB) and each op by `SYNC_PUSH_MAX_OP_BYTES` (default 128 KiB) — over-cap requests return HTTP 413. The body cap is enforced by a **streaming byte counter** that cancels the reader as soon as the cumulative size exceeds the cap, so a client that omits `Content-Length` and streams a chunked body cannot force the server to buffer a multi-hundred-MiB payload before rejection.
+- `POST /sync/push` — Applies a batch of client mutations. Each op has a client-generated `op_uuid` (server dedupes replays), an entity reference, an op kind (`insert` | `update` | `delete`, plus `supersede` for notes only — on a task or artifact it is rejected per op with `UNSUPPORTED_OP`), a payload, and an optional precondition object whose allowed keys are exactly `base_updated_at` (string), `expected_status` (string) and `expected_version` (integer ≥ 1), validated **per op** — an unknown key, a wrong type or `expected_version` < 1 fails only that op (`VALIDATION_ERROR` naming the key), never the batch; `insert` and `delete` accept no preconditions at all. Note ops: payload may carry `provenance` and `valid_until` (ISO with offset); `expected_version` → `VERSION_CONFLICT`, `expected_status` → `STATUS_CONFLICT` (both enforced whenever present), `base_updated_at` → `STALE_BASE` (likewise enforced on task AND artifact `update`, with the same ISO / string-equality comparison); `supersede` carries `payload.superseded_by`; a note `delete` result lists `relinked` predecessors; every task, note and artifact `insert`, every applied task `update`, a note `update` that changed `title`, `content`, `domain` or `tags`, and an artifact `update` that carries `title`, `content`, `tags` or `artifact_type` write a `pending_embeddings` row inside the push transaction (no TEI call on the push path; the next round of queue work indexes the item); a `delete` removes the queue row and then the index row in its transaction. Artifact ops follow the same rules as the MCP tools (`src/artifacts/store.ts`): besides `NOT_FOUND`, `STALE_BASE` and `STATUS_CONFLICT`, an `update` can return the conflicts `INVALID_STATUS_TRANSITION`, `CANNOT_MODIFY_LOCKED_ARTIFACT` (the payload carries `content`, even unchanged, while the row is `ready`, `executing` or `completed`) and `CONTENT_HASH_MISMATCH`, and a `delete` of a row in one of those three statuses returns `CANNOT_MODIFY_LOCKED_ARTIFACT`; each carries `current`. `artifact_type` is trimmed and lowercased, and content stores its hash. Snapshots of notes carry `status` (stored), `superseded_by`, `superseded_at`, `valid_until`, `provenance`, `version` — clients compute `expired` from `valid_until` with their own clock and should use `version` as their edit precondition. Wire details: a conflict may carry `detail` (`{missing: "id" | "superseded_by"}` on a note `NOT_FOUND` — `"superseded_by"` only from `supersede`; `{reason}` on `INVALID_SUCCESSOR`); a note delete result carries `relinked: [{entity_id, snapshot}]`; per-op rejections are `status: "error"` with `error: "<CODE>: <message>"` — `UNSUPPORTED_OP` (supersede on a non-note) and `VALIDATION_ERROR` (bad `valid_until`; malformed or unknown precondition keys; any precondition key on `insert`/`delete`; `expected_version` on anything but note `update`/`supersede`; `base_updated_at` on `supersede`; a blank `artifact_type`; an artifact update that carries `content` and would leave neither content nor pointer) — and, like conflicts, roll the `sync_op_log` claim back so a corrected retry with the same `op_uuid` applies. Stale ops are rejected INDIVIDUALLY — each rejection returns current server state; the batch never fails as a whole. Whole-request body is capped by `SYNC_PUSH_MAX_BYTES` (default 5 MiB) and each op by `SYNC_PUSH_MAX_OP_BYTES` (default 128 KiB) — over-cap requests return HTTP 413. The body cap is enforced by a **streaming byte counter** that cancels the reader as soon as the cumulative size exceeds the cap, so a client that omits `Content-Length` and streams a chunked body cannot force the server to buffer a multi-hundred-MiB payload before rejection.
 - `GET /sync/content/:content_hash` — Content-on-demand fetch for artifacts. Snapshot rows carry `content_hash` (in `metadata`) but never raw `content`; the mobile client caches content addressed by hash so status flips don't invalidate the cache. This endpoint materialises the body given a hash. Read-only — no change-log row, no side effects. Response shape on success: `{"content_hash": "...", "content": "..."}` with `Content-Type: application/json`. Errors: `400 INVALID_CONTENT_HASH` if the path parameter is not 64 lowercase hex chars (validated pre-query); `404 CONTENT_NOT_FOUND` if no artifact carries that hash, or if the inline content of every one that does no longer matches it; `404 CONTENT_NOT_INLINE` if a match exists but the artifact's content lives behind a `pointer` with no inline body — treat as not-viewable-on-device rather than resolving the pointer server-side. Content is content-addressed: multiple artifacts may share a hash, and the endpoint returns the content once regardless.
 
 **Protocol invariants (see design-doc §3–§4):**
@@ -373,7 +384,15 @@ The `/sync/*` HTTP endpoints are NOT MCP tools. The iOS Phase 1a client can't pa
 
 **TEI endpoint:** OpenAI-compatible `/v1/embeddings`. Health check via `/health` with 2-second timeout.
 
-**Graceful degradation:** `isEmbeddingAvailable()` checks TEI health before every search operation (and `scripts/reindex.ts` before it touches the database). If unavailable, returns `EMBEDDING_UNAVAILABLE` error with guidance to use `search_tasks` instead. Indexing on create/update is fire-and-forget (`.catch()` logs warning, never blocks the tool response).
+**Graceful degradation:** `isEmbeddingAvailable()` checks TEI health before every search operation (and `scripts/reindex.ts` before it touches the database). If unavailable, returns `EMBEDDING_UNAVAILABLE` error with guidance to use `search_tasks` instead. Each embedding call is aborted after `EMBEDDING_TIMEOUT_MS`.
+
+**Index queue** (`src/embeddings/queue.ts`): a save that changes indexed text writes the item's `pending_embeddings` row in the save's own transaction (`enqueueEmbeddingInTx`), so the item and the row commit or roll back together. After the commit the tool calls `processQueued(...)` without awaiting it. The row is deleted only in the transaction that writes the index rows for the text it stands for.
+- A worker reads the queue row, loads the source, embeds with no transaction open, then locks the row by `id`, `content_type`, `content_id` **and** `generation` and writes. If no row matches, a newer save or a delete owns the item and the worker writes nothing. Every statement by which a worker locks, updates or deletes a queue row must name all four.
+- Queue under the id Postgres returned, never the caller's argument: `content_id` is TEXT, and tools accept an upper-case UUID.
+- A delete calls `removeFromIndexInTx` in its transaction: queue row first, then index row.
+- Handoffs are files: `enqueueHandoffEmbedding` runs right after the file is written, never throws, and keeps the names that the database refused in memory for the next round.
+- Queue work (`workQueueOnce`) runs at startup and on `search_context`. At startup `reconcileIndexQueue` first queues what is neither indexed nor queued; compacted handoffs are left alone.
+- Compaction needs proof: a handoff with text is compacted only when it is not queued (`hasPendingEmbedding`) **and** all its chunks are in the index (`isHandoffIndexed`), checked in that order.
 
 **Chunking:** `extractHandoffText` recursively walks JSON objects, producing labeled `key: value` lines. Skips structural keys (stored_at, schema_version, etc.) and structural values (UUIDs, ISO timestamps, semver). `chunkText` splits at ~2000 chars on double-newline > single-newline > sentence boundaries. Undersized trailing chunks merge into previous.
 
@@ -438,6 +457,7 @@ Key variables:
 - `CORS_ORIGINS` (default: `https://claude.ai,https://claude.com`) — Comma-separated allowed origins.
 - `EMBEDDING_URL` (default: `http://embeddings:80`) — TEI server endpoint.
 - `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` — Model config for TEI.
+- `EMBEDDING_TIMEOUT_MS` (default: `30000`) — Abort budget for one embedding call. On timeout an item being indexed stays queued, and a search returns an error.
 - `ENTITY_TOOLS` (default: `auto`) — Register the six entity-graph tools and their deprecated aliases. `true` / `false` force it; `auto` (also unset or empty) turns them on when `ENTITY_EXTRACTION_ENABLED` or `ENTITY_GRAPH_ENABLED` is `true` or `ENTITY_EXTRACTION_PROVIDER` is anything but `none`. Other values warn once per process and behave as `auto`. Pure resolver `resolveEntityToolsEnabled`; `config.entityToolsEnabled` is a getter that reads the environment at access time.
 - `ENTITY_EXTRACTION_ENABLED` (default: `false`) — Enable background entity graph extraction on handoff/note writes. Related: `ENTITY_EXTRACTION_PROVIDER` (`ollama`/`api`/`none`), `ENTITY_EXTRACTION_ASYNC`, `ENTITY_MIN_CONFIDENCE`, `ENTITY_EXTRACTION_TIMEOUT_MS`, `OLLAMA_BASE_URL`, `OLLAMA_EXTRACTION_MODEL`, `ENTITY_API_KEY`, `ENTITY_API_BASE_URL`, `ENTITY_API_MODEL`, `ENTITY_API_FORMAT`. See the README env var tables for defaults.
 - `APP_VERSION` — The version `/health`, MCP server info and export manifests report. `image.yml` bakes `0.0.0-sha.<short>` into every build and `release.yml` stamps the release version onto the released image. Unset (running from source), it falls back to `package.json`, whose version is frozen at `0.0.0-development`: releases are git tags and image stamps, never a `package.json` bump.
@@ -448,7 +468,7 @@ Key variables:
 npm install
 npm run dev          # tsx watch with hot reload
 npm test             # vitest single run
-npm run build        # tsc + copy migrations to dist/
+npm run build        # tsc + fresh copy of the migrations in dist/
 npm start            # node dist/server.js (production)
 npx tsx src/db/seed.ts  # seed dev database with example tasks
 npm run reindex           # re-embed tasks/notes/artifacts into the search index (operator script)
@@ -492,9 +512,9 @@ from inside. See [`.devcontainer/BLAST-SETUP.md`](.devcontainer/BLAST-SETUP.md).
 
 4. **Don't hardcode URLs.** All external endpoints come from env vars via `config.ts`. No inline URLs to databases, embedding servers, or auth providers.
 
-5. **Don't skip graceful degradation.** Every external dependency (Postgres, TEI) must be wrapped in try/catch with meaningful fallback behavior. Embedding indexing is always fire-and-forget. Migration failure at startup logs and continues.
+5. **Don't skip graceful degradation.** Every external dependency (Postgres, TEI) must be wrapped in try/catch with meaningful fallback behavior. A save writes its index queue row in its own transaction and never waits for the embedding server. Migration failure at startup logs, continues, and is retried in the background.
 
-6. **Don't block tool responses on background work.** Embedding indexing uses `.catch()` fire-and-forget pattern. The tool response must return immediately.
+6. **Don't block tool responses on background work.** Queue the item for indexing inside the save's transaction (`enqueueEmbeddingInTx`), then call `processQueued(...)` after the commit without awaiting it; it never rejects. The tool response must not wait for the embedding server.
 
 7. **Don't add content primitives beyond the four layers** (handoffs, tasks, notes, artifacts) without updating ROADMAP.md first. All four are built and deployed.
 

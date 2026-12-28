@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { appendChange } from "../db/changes.js";
 import { baseUpdatedAtIsStale } from "../db/updated-at.js";
+import { enqueueEmbeddingInTx, removeFromIndexInTx } from "../embeddings/queue.js";
 
 /**
  * Shared artifact write path.
@@ -13,11 +14,11 @@ import { baseUpdatedAtIsStale } from "../db/updated-at.js";
  * Division of labour:
  *   - This module owns the row lock, the preconditions (expected_status,
  *     base_updated_at), status transitions, the content lock, content_hash,
- *     artifact_type normalisation and the change-log row.
+ *     artifact_type normalisation, the change-log row and the index queue row.
  *   - Callers own the transaction (`withTransaction` for MCP, the dedupe
  *     claim transaction for sync), input checks that need no row (UUID shape,
  *     dependency existence, "no updates"), and everything after the commit
- *     (embedding re-index, response shaping).
+ *     (indexing the queued item, response shaping).
  *
  * Every helper takes the caller's PoolClient and MUST be called inside an
  * open transaction: SELECT ... FOR UPDATE is transaction-scoped.
@@ -263,6 +264,7 @@ export async function insertArtifactInTx(
     ]
   );
   const row = res.rows[0];
+  await enqueueEmbeddingInTx(client, "artifact", row.id);
   const change = await appendChange(client, "artifact", row.id, "insert");
   return { ok: true, value: { row, seq: change.seq } };
 }
@@ -354,12 +356,22 @@ export async function updateArtifactInTx(
     `UPDATE artifacts SET ${sets.join(", ")} WHERE id = $${params.length + 1} RETURNING *`,
     [...params, current.id]
   );
+  // The fields that go into the index text.
+  if (
+    patch.title !== undefined ||
+    patch.content !== undefined ||
+    patch.tags !== undefined ||
+    patch.artifact_type !== undefined
+  ) {
+    await enqueueEmbeddingInTx(client, "artifact", current.id);
+  }
   const change = await appendChange(client, "artifact", current.id, "update");
   return { ok: true, value: { row: upd.rows[0], seq: change.seq } };
 }
 
 /**
- * Delete an artifact unless its status is locked, and log the tombstone.
+ * Delete an artifact unless its status is locked, take it out of the index and
+ * its queue, and log the tombstone.
  * Deleting a row that does not exist is a no-op, not a conflict, so replays
  * stay harmless; the tombstone is still logged so pullers can reconcile.
  */
@@ -376,6 +388,7 @@ export async function deleteArtifactInTx(
     return { ok: false, conflict: { kind: "cannot_modify_locked_artifact", current } };
   }
   if (current) await client.query("DELETE FROM artifacts WHERE id = $1", [current.id]);
+  await removeFromIndexInTx(client, "artifact", current?.id ?? id);
   const change = await appendChange(client, "artifact", current?.id ?? id, "delete");
   return { ok: true, value: { seq: change.seq } };
 }
