@@ -480,38 +480,64 @@ Because routing lives in the dashboard, domain names and tunnel IDs stay out of 
 
 ## Release Workflow
 
-Every push to `main` builds, scans, and publishes a SHA-tagged image. A release promotes one of those tested images — no version-bump commit, no rebuild, no test re-run.
+Every push to `main` builds, scans, and publishes a SHA-tagged image for `linux/amd64` and `linux/arm64`. A release promotes one of those tested images — no version-bump commit, no rebuild, no test re-run.
 
 **Image pipeline (on push to main):**
 ```
-Push → ci (build + tests) → on success: Docker build → Trivy container scan → Push sha-<hash> to GHCR
+Push → ci (build + tests, on amd64) → on success, for each architecture on its own native runner:
+         Docker build → Trivy container scan → Push sha-<hash>-<arch> to GHCR
+  → both passed: join the two under sha-<hash>
 ```
+
+A pull request that changes the `Dockerfile`, `.dockerignore` or `image.yml` also builds and scans both architectures, and pushes nothing.
 
 **Release pipeline (one button):**
 ```
-Pick version + newest sha image → Trivy re-scan (today's CVE data) → Stamp version (no rebuild)
-  → /health must report the new version → SBOM + scan report + release notes
-  → Push <version> + latest → Tag + GitHub Release with the files attached
+Pick version + newest sha image → for each architecture on its own native runner:
+         Trivy re-scan (today's CVE data) → Stamp version (no rebuild)
+         → /health must report the new version → SBOM + scan report
+         → Push release-<version>-<arch>
+  → both passed: join the two under <version> → Move the floating tags → Release notes
+  → Tag + GitHub Release with the files attached
 ```
 
-Every GitHub Release carries three files for downstream consumers:
+**Image tags:**
+
+| Tag | Follows |
+|---|---|
+| `1.2.3` | That release only. It never moves. |
+| `1.2` | The newest `1.2.x`. |
+| `1` | The newest `1.x.y`, from 1.0.0 on. There is no `0` tag, because 0.x versions promise nothing to each other. |
+| `latest` | The newest stable release, across major versions. |
+
+Every tag is one multi-platform image, and Docker picks the architecture. A release moves a floating tag only if it is the highest stable version that the tag covers, so a patch to an older line never moves `latest` back. That also counts a newer release that moved its tags and then failed before it was finished. A prerelease moves none of them. The `sha-*` tags are unreleased builds and the `release-*` tags are the parts of a release; use neither in a deployment.
+
+Every GitHub Release carries these files for downstream consumers:
 
 - **`RELEASE_NOTES.md`**, also the release description. It has:
-  - the image tag and pinnable digest;
-  - what the release fixed: the known vulnerabilities in the previous release's image that this image no longer has (both scanned with the same data), the CodeQL alerts closed, and security-related PRs;
+  - the version's section of `CHANGELOG.md`;
+  - the image tags, platforms and pinnable digest;
+  - what the release fixed: the known vulnerabilities in the previous release's amd64 image that this one no longer has (both scanned with the same data), the CodeQL alerts closed, and security-related PRs;
   - what is new: vulnerabilities in packages added or changed since the previous release;
-  - the release-time scan result;
+  - the release-time scan result for each architecture;
   - the merged changes grouped by type (from conventional-commit PR titles), with a compare link.
-- **`sbom.cdx.json`**, a CycloneDX SBOM of every OS and npm package in the image.
-- **`trivy-report.json`**, the release-time vulnerability scan at all severities, including known issues with no upstream fix.
+- **`sbom.cdx.json`** (amd64) and **`sbom-arm64.cdx.json`**, a CycloneDX SBOM of every OS and npm package in the image.
+- **`trivy-report.json`** (amd64) and **`trivy-report-arm64.json`**, the release-time vulnerability scan at all severities, including known issues with no upstream fix.
 
 A dry run produces the same files as a workflow artifact without publishing anything.
 
 Optional: the workflow's own token cannot read Dependabot alerts. To also list the Dependabot alerts closed in each release (split into runtime and dev-only), create a fine-grained token scoped to this repository with only **Dependabot alerts: Read**, and save it as the `DEPENDABOT_ALERTS_TOKEN` repository secret.
 
-Insecure images never reach the registry — the image is built only after `ci` passes, and the Trivy container scan (OS packages and npm packages) gates the push. The release re-scans the same image, so a CVE published between the merge and the release blocks it.
+Insecure images never reach the registry — the image is built only after `ci` passes, and the Trivy container scan (OS packages and npm packages) gates the push for each architecture. The release re-scans the same images, so a CVE published between the merge and the release blocks it.
 
 **Versions** live in git tags and the image, not in `package.json` (frozen at `0.0.0-development`). Unreleased images report `0.0.0-sha.<hash>` from `/health`; a released image reports its version, because the release sets `APP_VERSION` on the tested image without touching its code layers.
+
+**Before a stable release**, `main` needs two things, and the release stops before it publishes anything if one is missing:
+
+1. `CHANGELOG.md` has a section for the version: rename `## [Unreleased]` to `## [<version>] - <date>`, add an empty Unreleased above it, and update the compare links at the bottom.
+2. Every compose file, script and guide that names the image uses the right tag: `latest` for a 0.x version, the major version (`1`) from 1.0.0 on. That way a compose file someone keeps never jumps to the next major version.
+
+A dry run checks both. A prerelease needs neither.
 
 **To cut a release:** Actions → **release** → **Run workflow**, choose patch / minor / major, run. Or:
 
@@ -523,11 +549,22 @@ gh workflow run release.yml -f bump=minor -f dry_run=true  # validate everything
 
 If newer commits on `main` have no image yet (ci failed, or `image.yml` is still running), the release uses the newest commit that has one and warns about the ones it skipped. Pass `-f source_sha=<commit>` to choose a commit explicitly.
 
-Old SHA-tagged images are pruned weekly (90-day retention). Released images carry their version tag and are kept.
+**Cleanup:** `cleanup.yml` runs weekly. It keeps every image with a tag that does not start with `sha-`, everything newer than 90 days, and every part that a kept image lists. Everything else, untagged leftovers included, is up for deletion. If it cannot read the full picture from the registry, it deletes nothing and fails. The `release-<version>-<arch>` tags are kept for good, also those of a release that failed.
+
+**Deleting is off until you turn it on.** Until the repository variable `CLEANUP_DELETE` is `true`, every run, scheduled or manual, only lists what it would delete. Leave it off until after 1.0.0. Storage for a public package is free, so deleting only tidies the package page. When you want it, read a dry run first, then turn it on:
+
+```bash
+gh workflow run cleanup.yml                         # list, delete nothing
+gh variable set CLEANUP_DELETE --body true          # from now on, the weekly run deletes
+gh workflow run cleanup.yml -f dry_run=false        # delete now; needs CLEANUP_DELETE too
+gh variable delete CLEANUP_DELETE                   # back to listing only
+```
+
+GitHub can [restore a deleted version](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) for 30 days, unless its name has been used again.
 
 ## Pulling Without Cloning
 
-You can run Auxiliary Mind directly from the published GHCR image without cloning the repository:
+You can run Auxiliary Mind directly from the published GHCR image without cloning the repository. The image runs natively on `linux/amd64` and `linux/arm64` (older releases are amd64 only). The example follows `latest`; [Release Workflow](#release-workflow) lists the other tags:
 
 ```bash
 # Create a minimal docker-compose.yml
@@ -564,7 +601,7 @@ Three scans gate code on its way in, and none needs an account or secret. Only h
 
 **After merge (on every push to `main`):**
 
-- **Container scan (Trivy, `image.yml`)** runs on the freshly built image before it is pushed to GHCR. It needs no account, token, or secret. It fails on HIGH and CRITICAL CVEs that have a fix available, in OS packages and Node modules alike, and ignores CVEs with no fix (the base image carries dozens of those in Debian packages that nobody downstream can patch). The production stage applies Debian's published package updates when the image is built (`apt-get upgrade`), so a fix that has not reached the `node:22-slim` tag yet is still picked up by a build without layer cache (the image workflow runs a plain `docker build` on a fresh runner and imports no layer cache, so every CI build is uncached; locally use `docker build --no-cache`). The build therefore needs to reach Debian's package mirrors, and fails if it cannot. A Debian finding that a fresh build does not clear means apt could not install the fix: it is not in the image's Debian release yet, or it needs a new package that `apt-get upgrade` does not add. An npm finding needs a dependency update.
+- **Container scan (Trivy, `image.yml`)** runs on the freshly built image of each architecture before it is pushed to GHCR. It needs no account, token, or secret. It fails on HIGH and CRITICAL CVEs that have a fix available, in OS packages and Node modules alike, and ignores CVEs with no fix (the base image carries dozens of those in Debian packages that nobody downstream can patch). The production stage applies Debian's published package updates when the image is built (`apt-get upgrade`), so a fix that has not reached the `node:22-slim` tag yet is still picked up by a build without layer cache (the image workflow runs a plain `docker build` on a fresh runner and imports no layer cache, so every CI build is uncached; locally use `docker build --no-cache`). The build therefore needs to reach Debian's package mirrors, and fails if it cannot. A Debian finding that a fresh build does not clear means apt could not install the fix: it is not in the image's Debian release yet, or it needs a new package that `apt-get upgrade` does not add. An npm finding needs a dependency update.
 
 An advisory published after a package is already on `main` is not something a PR gate can catch. Between pushes, **Dependabot alerts** (repository Settings → Code security) flag vulnerable packages in `package-lock.json`, and Dependabot opens update PRs for them.
 
@@ -652,6 +689,8 @@ If you see `Postgres migrations skipped — database not available`, the server 
 Corporate npm registries (Artifactory, Nexus) may not proxy all transitive dependencies from the public npm registry. Either run `npm install` on a non-corporate network, configure your registry to proxy the missing package, or request the package be added to your organization's allowlist.
 
 ## Security
+
+To report a problem privately, see [SECURITY.md](SECURITY.md); the design for 1.0 is described in [docs/security-model.md](docs/security-model.md).
 
 This server holds personal operational data — handoff state, tasks, knowledge entries, artifacts, execution logs. It is designed to run behind a reverse proxy that handles authentication. **Never expose the MCP server directly to the internet.**
 

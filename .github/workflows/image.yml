@@ -5,48 +5,79 @@ name: image
 # always executes this file as it exists on the default branch, and GITHUB_SHA
 # is the default branch head at trigger time, so every step below works from
 # the commit ci actually tested: workflow_run.head_sha.
+#
+# Jobs:
+#   build   one per architecture, each on a native runner: build, scan with
+#           Trivy, push as sha-<short>-<arch>.
+#   merge   joins the two pushed digests under sha-<short>, the only tag
+#           release.yml looks for. So that tag exists only when both
+#           architectures were built and passed the scan.
+#   notify  reports the result.
+#
+# A pull request that changes how the image is built runs the build job from
+# its own copy of this file. It pushes nothing, and merge and notify do not run.
 on:
   workflow_run:
     workflows: [ci]
     types: [completed]
     branches: [main]
+  pull_request:
+    branches: [main]
+    paths: [Dockerfile, .dockerignore, .github/workflows/image.yml]
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  IMAGE: ghcr.io/onideus/auxiliary-mind
+  SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
-  image:
-    # The branches filter matches the head branch name only, which a fork PR
-    # can also call "main"; requiring a push event in this repository rules
-    # that out.
+  build:
+    # For workflow_run, the branches filter matches the head branch name only,
+    # which a fork PR can also call "main"; requiring a push event in this
+    # repository rules that out.
     if: >-
-      github.event.workflow_run.conclusion == 'success'
+      github.event_name == 'pull_request'
+      || (github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.event == 'push'
-      && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
+      && github.event.workflow_run.head_repository.full_name == github.repository)
+    strategy:
+      # One architecture's failure must not hide the other's scan result.
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
+    # The matrix legs share one set of outputs. Each leg sets the one with its
+    # own name, and the empty value it has for the other does not override it.
+    outputs:
+      digest_amd64: ${{ steps.push.outputs.digest_amd64 }}
+      digest_arm64: ${{ steps.push.outputs.digest_arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.SOURCE_SHA }}
 
       - name: Compute short SHA
         id: sha
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: echo "short_sha=${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+        run: echo "short_sha=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
       # Unreleased builds report 0.0.0-sha.<short> from /health. release.yml
       # stamps the real version onto this same image when it is released;
       # package.json's version (0.0.0-development) is not used for either.
       - name: Build Docker image
+        env:
+          SHORT_SHA: ${{ steps.sha.outputs.short_sha }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          docker build \
-            --build-arg APP_VERSION=0.0.0-sha.${{ steps.sha.outputs.short_sha }} \
-            -t ghcr.io/onideus/auxiliary-mind:sha-${{ steps.sha.outputs.short_sha }} \
+          docker build --platform "linux/${ARCH}" \
+            --build-arg "APP_VERSION=0.0.0-sha.${SHORT_SHA}" \
+            -t "${IMAGE}:sha-${SHORT_SHA}-${ARCH}" \
             .
 
       # Trivy is the only vulnerability scan in the pipeline. It replaced the
@@ -59,15 +90,16 @@ jobs:
       # ignore-unfixed is the working equivalent of Snyk's
       # --exclude-base-image-vulns: node:22-slim ships dozens of HIGH Debian
       # CVEs with no fix available, which we cannot patch. Anything with a
-      # fix, in our own layers or in the base image, still fails the gate;
-      # a base-image fix means rebuilding on a newer node:22-slim.
+      # fix still fails the gate. The Dockerfile applies Debian's published
+      # updates on every build, so a Debian finding that is left means apt
+      # could not install the fix; an npm finding needs a dependency update.
       # Caching is on by default in the action, which the maintainers
       # recommend to avoid vulnerability-DB rate limits.
       - name: Trivy container scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ghcr.io/onideus/auxiliary-mind:sha-${{ steps.sha.outputs.short_sha }}
+          image-ref: ${{ env.IMAGE }}:sha-${{ steps.sha.outputs.short_sha }}-${{ matrix.arch }}
           scanners: vuln
           vuln-type: os,library
           severity: HIGH,CRITICAL
@@ -76,22 +108,84 @@ jobs:
           format: table
 
       - name: Log in to GHCR
+        if: github.event_name == 'workflow_run'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push SHA-tagged image to GHCR
-        run: docker push ghcr.io/onideus/auxiliary-mind:sha-${{ steps.sha.outputs.short_sha }}
+      # Only after the scan. The merge job works from the digest, not the tag.
+      - name: Push this architecture
+        id: push
+        if: github.event_name == 'workflow_run'
+        env:
+          SHORT_SHA: ${{ steps.sha.outputs.short_sha }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker push "${IMAGE}:sha-${SHORT_SHA}-${ARCH}"
+          REF=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:sha-${SHORT_SHA}-${ARCH}")
+          echo "digest_${ARCH}=${REF#*@}" >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: build
+    if: github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # By digest, so what the tag names is what was scanned. The result is
+      # checked before the tag exists: --dry-run prints the same index.
+      - name: Join both architectures under the SHA tag
+        env:
+          AMD64: ${{ needs.build.outputs.digest_amd64 }}
+          ARM64: ${{ needs.build.outputs.digest_arm64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AMD64" ] || [ -z "$ARM64" ]; then
+            echo "::error::A digest is missing (amd64: '${AMD64}', arm64: '${ARM64}'). Re-run all jobs, not only the failed ones."
+            exit 1
+          fi
+          TAG="${IMAGE}:sha-${SOURCE_SHA:0:7}"
+          PLATFORMS=$(docker buildx imagetools create --dry-run -t "$TAG" "${IMAGE}@${AMD64}" "${IMAGE}@${ARM64}" \
+            | jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(",")')
+          if [ "$PLATFORMS" != "amd64,arm64" ]; then
+            echo "::error::${TAG} would hold '${PLATFORMS}', expected amd64,arm64. It was not created."
+            exit 1
+          fi
+          docker buildx imagetools create -t "$TAG" "${IMAGE}@${AMD64}" "${IMAGE}@${ARM64}"
+
+  notify:
+    needs: [build, merge]
+    if: ${{ always() && github.event_name == 'workflow_run' && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Only for the local ntfy-notify action.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Compute short SHA
+        id: sha
+        run: echo "short_sha=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
       - name: Notify on completion
-        if: always()
         uses: ./.github/actions/ntfy-notify
         with:
           url: ${{ secrets.NTFY_URL }}
           token: ${{ secrets.NTFY_TOKEN }}
-          title: "Image ${{ job.status }}: sha-${{ steps.sha.outputs.short_sha }}"
-          message: Image build ${{ job.status }} for sha-${{ steps.sha.outputs.short_sha }}
-          priority: ${{ job.status == 'success' && 'default' || 'high' }}
-          tags: ${{ job.status == 'success' && 'white_check_mark' || 'x' }}
+          title: "Image ${{ needs.merge.result == 'success' && 'success' || 'failure' }}: sha-${{ steps.sha.outputs.short_sha }}"
+          message: "Image build for sha-${{ steps.sha.outputs.short_sha }}: build ${{ needs.build.result }}, merge ${{ needs.merge.result }}"
+          priority: ${{ needs.merge.result == 'success' && 'default' || 'high' }}
+          tags: ${{ needs.merge.result == 'success' && 'white_check_mark' || 'x' }}

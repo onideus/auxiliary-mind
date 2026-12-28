@@ -3,7 +3,24 @@ name: cleanup
 on:
   schedule:
     - cron: '0 6 * * 0'
+  # A manual run lists what it would delete, unless dry_run is turned off. The
+  # repository variable CLEANUP_DELETE must allow deleting as well; see below.
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'List what would be deleted, delete nothing'
+        type: boolean
+        default: true
+      # A string, because the number 0 would count as "not set" below.
+      retention_days:
+        description: 'Keep builds newer than this many days. Below 90 only with dry_run.'
+        type: string
+        default: '90'
+
+# Two runs at once could each read a version list the other is changing.
+concurrency:
+  group: cleanup
+  cancel-in-progress: false
 
 permissions:
   packages: write
@@ -11,7 +28,6 @@ permissions:
 env:
   OWNER: onideus
   PACKAGE: auxiliary-mind
-  RETENTION_DAYS: 90
 
 jobs:
   prune:
@@ -19,68 +35,25 @@ jobs:
     permissions:
       packages: write
     steps:
-      # Only for the local ntfy-notify action; nothing else here reads the repo.
+      # For the prune script and the local ntfy-notify action.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/actions
+          sparse-checkout: .github
           persist-credentials: false
 
-      - name: Prune old SHA-tagged images
+      # Keeps every version with a tag other than sha-*, everything newer than
+      # the retention window, and every manifest those list. Deletes the rest,
+      # untagged leftovers included. The script explains the order.
+      # Until the owner has read a dry run and set the variable, every run,
+      # scheduled or manual, only lists.
+      - name: Prune old images
         id: prune
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          cutoff_epoch=$(date -u -d "${RETENTION_DAYS} days ago" +%s)
-          pruned=0
-          preserved=0
-
-          gh api --paginate \
-            "/users/${OWNER}/packages/container/${PACKAGE}/versions" \
-            > versions.json
-
-          while read -r version; do
-            id=$(echo "$version" | jq -r '.id')
-            updated=$(echo "$version" | jq -r '.updated_at')
-            tags_csv=$(echo "$version" | jq -r '[.metadata.container.tags[]?] | join(",")')
-
-            if [ -z "$tags_csv" ]; then
-              echo "SKIP id=$id — untagged version"
-              continue
-            fi
-
-            has_release_tag=false
-            while IFS= read -r t; do
-              [ -z "$t" ] && continue
-              case "$t" in
-                sha-*) : ;;
-                *) has_release_tag=true ;;
-              esac
-            done < <(echo "$version" | jq -r '.metadata.container.tags[]?')
-
-            if $has_release_tag; then
-              echo "PRESERVE id=$id tags=[$tags_csv] — referenced by release"
-              preserved=$((preserved + 1))
-              continue
-            fi
-
-            updated_epoch=$(date -u -d "$updated" +%s)
-            if [ "$updated_epoch" -ge "$cutoff_epoch" ]; then
-              echo "PRESERVE id=$id tags=[$tags_csv] — within ${RETENTION_DAYS}-day retention window"
-              preserved=$((preserved + 1))
-              continue
-            fi
-
-            echo "PRUNE id=$id tags=[$tags_csv] updated=$updated"
-            gh api --method DELETE \
-              "/users/${OWNER}/packages/container/${PACKAGE}/versions/${id}"
-            pruned=$((pruned + 1))
-          done < <(jq -c '.[]' versions.json)
-
-          echo "Summary: pruned=${pruned}, preserved=${preserved}"
-          echo "pruned=${pruned}" >> "$GITHUB_OUTPUT"
-          echo "preserved=${preserved}" >> "$GITHUB_OUTPUT"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Deletes only when the repository variable CLEANUP_DELETE is "true".
+          DRY_RUN: ${{ vars.CLEANUP_DELETE != 'true' || inputs.dry_run || false }}
+          RETENTION_DAYS: ${{ inputs.retention_days || '90' }}
+        run: node .github/scripts/prune-images.mjs
 
       - name: Notify on completion
         if: always()
@@ -89,6 +62,9 @@ jobs:
           url: ${{ secrets.NTFY_URL }}
           token: ${{ secrets.NTFY_TOKEN }}
           title: GHCR cleanup ${{ job.status }}
-          message: Pruned ${{ steps.prune.outputs.pruned || '?' }}, preserved ${{ steps.prune.outputs.preserved || '?' }}
+          message: >-
+            ${{ steps.prune.outputs.would_prune
+            && format('Dry run, nothing deleted. Would prune {0}, preserve {1}', steps.prune.outputs.would_prune, steps.prune.outputs.preserved)
+            || format('Pruned {0}, preserved {1}', steps.prune.outputs.pruned || '?', steps.prune.outputs.preserved || '?') }}
           priority: ${{ job.status == 'success' && 'default' || 'high' }}
           tags: ${{ job.status == 'success' && 'broom' || 'x' }}
