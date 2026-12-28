@@ -94,6 +94,13 @@ describe("single-item indexer outcomes", () => {
       expect(await run("item-3")).toBe("lost");
     });
 
+    it(`${name} resolves "queued" on a 4xx that a later attempt can get past`, async () => {
+      for (const status of [408, 424, 429]) {
+        embedFailures.set("item-5", new Error(`Embedding server error (${status}): try later`));
+        expect(await run("item-5"), String(status)).toBe("queued");
+      }
+    });
+
     it(`${name} still throws on a 4xx`, async () => {
       embedFailures.set("item-4", badRequest());
       await expect(run("item-4")).rejects.toThrow("Embedding server error (413)");

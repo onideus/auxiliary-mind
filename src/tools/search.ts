@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { config } from "../config.js";
 import { pool, query } from "../db/client.js";
 import { generateEmbedding, isEmbeddingAvailable, rerankResults } from "../embeddings/client.js";
-import { workQueueOnce } from "../embeddings/queue.js";
+import { catchUpBeforeSearch, getIndexError, type QueueCounts } from "../embeddings/queue.js";
 import { lookupEntities, computeEnvelope, emptyEnvelope, generateBoundaryNotice } from "./entities.js";
 import { expandQuery } from "./search-aliases.js";
 import { recognizeEntities, type RecognizedEntity } from "../entities/recognizer.js";
@@ -352,6 +352,32 @@ export function buildGraphOnlyFetchSql(
               `;
 }
 
+/** Longest wait for the embedding of a search's own question. */
+const QUERY_EMBEDDING_TIMEOUT_MS = 10_000;
+
+const INDEX_NOTICE =
+  "Some saved items are not indexed yet, so results may miss recent items or show older text; " +
+  "read an item with its get_ tool before relying on it.";
+
+/** Stuck items stay as they are until someone acts, so what search shows of them is wrong for long. */
+const stuckNotice = (stuck: number): string =>
+  `${stuck} saved item${stuck === 1 ? " has" : "s have"} failed to be indexed several times: ` +
+  "missing from results, or shown with older text, until that is fixed; " +
+  "read an item with its get_ tool before relying on it.";
+
+/** Response fields that say the index is behind; none when nothing is queued or it is unknown. */
+function indexStatusFields(counts: QueueCounts | null): Record<string, unknown> {
+  if (!counts || counts.pending === 0) return {};
+  const { pending, stuck } = counts;
+  const indexError = getIndexError();
+  const notices = [
+    ...(pending > stuck ? [INDEX_NOTICE] : []),
+    ...(stuck > 0 ? [stuckNotice(stuck)] : []),
+    ...(indexError ? [`Nothing can be indexed at the moment. ${indexError.message}.`] : []),
+  ];
+  return { index_status: { pending, stuck }, index_notice: notices.join(" ") };
+}
+
 const SEARCH_CONTEXT_DESCRIPTION = `Semantic search across handoffs, tasks, notes and artifacts: the primary search. With the embedding server down it returns EMBEDDING_UNAVAILABLE: use search_tasks.
 
 CALL THIS WHEN: the topic touches prior decisions or designs; the user names a person, project or system; before recommending or changing anything.
@@ -362,7 +388,7 @@ Lifecycle (notes): a matching superseded note is replaced by the head of its cha
 
 Read context_envelope first: address boundary_detected or constraint_alerts before advising.
 
-Returns: results[] (notes add note_status, successor_title, matched_via), context_envelope, lifecycle_notices[], redirected (superseded matches replaced by a returned successor), next_step, counts.`;
+Returns: results[] (notes add note_status, successor_title, matched_via), context_envelope, lifecycle_notices[], redirected (superseded matches replaced by a returned successor), index_status, next_step, counts.`;
 
 export function registerSearchTools(mcpServer: McpServer): void {
   // \u2500\u2500 search_context \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
@@ -432,11 +458,14 @@ export function registerSearchTools(mcpServer: McpServer): void {
         const expandedQuery = expandQuery(args.query);
         // Prepend nomic search_query prefix
         const queryText = `search_query: ${expandedQuery}`;
-        const embedding = await generateEmbedding(queryText);
+        const embedding = await generateEmbedding(
+          queryText,
+          Math.min(config.embeddingTimeoutMs, QUERY_EMBEDDING_TIMEOUT_MS)
+        );
 
-        // TEI just confirmed working: a good moment to work on the index queue.
-        // Not awaited, never rejects.
-        void workQueueOnce();
+        // TEI just confirmed working: a good moment to work on the index queue,
+        // before the index is read. Never rejects.
+        const indexStatus = indexStatusFields(await catchUpBeforeSearch());
         const limit = args.limit ?? 5;
         const rerankerEnabled = Boolean(config.rerankerUrl);
         // When reranking is enabled we widen the candidate pool so the
@@ -634,6 +663,7 @@ export function registerSearchTools(mcpServer: McpServer): void {
                 lifecycle_notices: [...kept.map((n) => n.text), ...systemNotices],
                 redirected: 0,
                 total: 0,
+                ...indexStatus,
                 ...(kept.length > 0
                   ? {
                       next_step:
@@ -778,6 +808,7 @@ export function registerSearchTools(mcpServer: McpServer): void {
           pre_dedup_count: candidateCount,
           lifecycle_notices: [...keptNotices.map((n) => n.text), ...systemNotices],
           redirected: redirectedCount,
+          ...indexStatus,
           context_envelope: envelope,
           next_step: nextStep,
         };

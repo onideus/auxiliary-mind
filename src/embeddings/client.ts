@@ -23,7 +23,10 @@ export function getLastEmbeddingSuccess(): string | null {
   return lastEmbeddingSuccess;
 }
 
-export async function generateEmbedding(text: string): Promise<number[]> {
+export async function generateEmbedding(
+  text: string,
+  timeoutMs: number = config.embeddingTimeoutMs
+): Promise<number[]> {
   if (!config.embeddingUrl) {
     throw new Error("EMBEDDING_URL not configured — semantic search unavailable");
   }
@@ -35,7 +38,7 @@ export async function generateEmbedding(text: string): Promise<number[]> {
       model: config.embeddingModel,
       input: text.slice(0, 32000),
     }),
-    signal: AbortSignal.timeout(config.embeddingTimeoutMs),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!response.ok) {
