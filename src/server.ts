@@ -246,6 +246,16 @@ interface ResponseLogOptions {
 }
 
 /**
+ * How a JSON-RPC reply ended, for the log line. A tool error arrives as a
+ * result that carries `isError`. Null when the reply has neither part.
+ */
+function rpcStatus(reply: Record<string, unknown>): "success" | "error" | null {
+  if (reply.error) return "error";
+  if (!reply.result) return null;
+  return (reply.result as { isError?: unknown }).isError === true ? "error" : "success";
+}
+
+/**
  * Read the cloned response body and emit a structured log line. Runs after
  * the response has been handed back so it adds zero latency to the request
  * path. Reading must be fully best-effort — a stream error here cannot
@@ -287,14 +297,12 @@ async function logMcpResponse(opts: ResponseLogOptions): Promise<void> {
 
       const sseData = parseSseDataPayload(bodyText);
       if (sseData) {
-        if (sseData.error) resultStatus = "error";
-        else if (sseData.result) resultStatus = "success";
+        resultStatus = rpcStatus(sseData) ?? resultStatus;
       } else {
         // Non-SSE responses (transport errors, 405s) are plain JSON.
         try {
           const parsed = JSON.parse(bodyText) as Record<string, unknown>;
-          if (parsed.error) resultStatus = "error";
-          else if (parsed.result) resultStatus = "success";
+          resultStatus = rpcStatus(parsed) ?? resultStatus;
         } catch {
           // Best-effort — leave resultStatus as is.
         }

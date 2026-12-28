@@ -21,7 +21,7 @@ Scope (tasks, notes, artifacts):
 - work: job and project work.
 - personal: health, family, finance, life admin.
 - shared: reusable across both (architecture decisions, open-source work, general patterns).
-Choose from the content; when it is unclear, ask. On list and search tools, omitting scope covers all three. get_latest_handoff and get_handoff have a different scope parameter (full, work, personal) that hides fields of a handoff.
+Choose from the content; when it is unclear, ask. On the list and keyword search tools for these three, omitting scope covers all; search_context takes no scope. get_latest_handoff and get_handoff have a different scope parameter (full, work, personal) that hides fields of a handoff.
 
 Note provenance (where a note's content came from):
 - stated: the user said it directly.
@@ -43,4 +43,4 @@ Read before write:
 
 Session labels: set active_context.session_meta.label to YYYY-MM-DD-vNN, the date plus a two-digit counter for that day (for example 2026-04-10-v01), with surface and model when known. On the last write of a session, pass final=true.
 
-Errors come back as JSON {error: true, code, message}; branch on code.`;
+Every reply is one JSON object. An error has error: true, code and message; branch on code. List and search replies have found: false when they hold no item; next_step or total_count may say why. If a list or search answers with an error, it did not look. NOT_FOUND means it looked and there is no such record.`;

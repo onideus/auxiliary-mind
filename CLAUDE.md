@@ -75,7 +75,9 @@ Before adding or modifying MCP tools, read the `mcp-builder` skill reference for
 
 Search and retrieval tool descriptions (`search_context`, `search_notes`, `search_tasks`, `search_artifacts`, `get_note_history` and `get_latest_handoff`) carry the CALL-THIS-WHEN / DO-NOT-CALL-WHEN / CONSEQUENCE-OF-SKIPPING structure as three labelled lines, one line each: `CALL THIS WHEN:`, `DO NOT CALL WHEN:`, `CONSEQUENCE OF SKIPPING:`. The pattern enumerates trigger conditions, non-triggers, and the cost of failing to call the tool when needed, and produces measurably higher call-through rates than purely informational descriptions. When adding new search or retrieval tools, follow this pattern. Write and fetch tools (which are reactive to explicit user requests) do not carry the labels; give them at most one short "Call when … / not when …" line when the name does not make it obvious. `tool-budget.test.ts` checks which tools carry the labels.
 
-Tools are registered only through `registerTool` in `src/tools/tool-aliases.ts`; no other code calls the SDK's own `registerTool`.
+Tools are registered only through `registerTool` in `src/tools/tool-aliases.ts`, which calls `addTool` in `src/tools/respond.ts`; no other code calls the SDK's own `registerTool`.
+
+**Replies and arguments.** `src/tools/respond.ts` owns both. Every reply is one text block with one JSON object, built by `jsonResponse`, `errorResponse` (`error: true`, `code`, `message`, and extra fields such as `current`) or `failureResponse` (for a caught error: `VALIDATION_ERROR` when the input is at fault, else `DB_ERROR`); an error also sets the MCP `isError` flag. List and search replies carry `found`; error replies never do. Inputs are strict: an unknown parameter is refused by name, also inside `edits`; ids use `uuid()`; a `limit` or `offset` out of range is refused, not adjusted. Free-form objects (`metadata`, `pointer`, `active_context`) stay open. `create_handoff` and `update_handoff` also let the fields of a loaded handoff through (`LOADED_FIELDS` in `handoff.ts`, not published), drop them and name them in `ignored`: a new field in the reply of `get_latest_handoff` or `get_handoff` belongs in that list. The SDK would answer a schema failure with plain text, so it gets a schema that publishes the strict one and accepts everything, and `addTool` checks the arguments itself. Each tool names its `kind`, which becomes its MCP hints: `read`, `add` (adds a record or text, loses nothing), `change` (overwrites or deletes), or `add-external` for an `add` that also sends text to a model. The first three publish `openWorldHint: false`, because the tool's own work stays in this store (background extraction, off by default, is not covered). `create_handoff` and `update_handoff` are `add`, but `change` when `RETENTION_COUNT` is positive, and `create_handoff` also under `COMPACTION_MODE=in-place`. An alias follows its target.
 
 ### Tool naming
 
@@ -89,7 +91,7 @@ Every tool name is `verb_noun`, snake_case. The noun is singular when the tool h
 
 `search_context` (the one cross-type search) and `get_latest_handoff` (`get_` plus a qualifier) are the established exceptions-that-fit. New tools follow this convention; do not add synonyms (`store_`, `patch_`, `browse_`, `fetch_`).
 
-**Deprecated aliases (this release only).** Nine tools were renamed (`store_handoff`→`create_handoff`, `patch_handoff`→`update_handoff`, `store_artifact`→`create_artifact`, `patch_artifact`→`edit_artifact`, `str_replace_note`→`edit_note`, `browse_entities`→`list_entities`, `entity_relations`→`get_entity_relations` — the tool only; the table keeps its name —, `run_extraction`→`create_extraction_run`, `compare_extractions`→`compare_extraction_runs`). `src/tools/tool-aliases.ts` holds the old→new table and `registerTool(...)`: for a renamed tool it registers the new name and, while `LEGACY_TOOL_NAMES` is on (default), the old name with the same schema and handler, the description `Deprecated alias of <new>. …`, and a `[deprecated-tool] <old> called; use <new>` log line per call. `str_replace_note` is the one exception: an explicit adapter keeps its old input (`old_str`/`new_str`), numeric `replacements`, and old error bodies. No description, prompt or error message may point callers at an old name. The aliases and the flag are removed next release (ROADMAP).
+**Deprecated aliases (this release only).** Nine tools were renamed (`store_handoff`→`create_handoff`, `patch_handoff`→`update_handoff`, `store_artifact`→`create_artifact`, `patch_artifact`→`edit_artifact`, `str_replace_note`→`edit_note`, `browse_entities`→`list_entities`, `entity_relations`→`get_entity_relations` — the tool only; the table keeps its name —, `run_extraction`→`create_extraction_run`, `compare_extractions`→`compare_extraction_runs`). `src/tools/tool-aliases.ts` holds the old→new table and `registerTool(...)`: for a renamed tool it registers the new name and, while `LEGACY_TOOL_NAMES` is on (default), the old name with the same `kind`, schema and handler, the description `Deprecated alias of <new>. …`, and a `[deprecated-tool] <old> called; use <new>` log line per call. `str_replace_note` is the one exception: an explicit adapter keeps its old input (`old_str`/`new_str`), numeric `replacements`, and old error bodies. No description, prompt or error message may point callers at an old name. The aliases and the flag are removed next release (ROADMAP).
 
 ## Pipeline metadata contract (cc-prompt artifacts)
 
@@ -138,6 +140,8 @@ src/
                            #   list_entities, get_entity_relations
     prompts.ts             # MCP prompts: session_start, architect, plan
     compaction.ts          # Handoff compaction logic (pure; COMPACTION_MODE lives in config)
+    respond.ts             # Every tool's replies (jsonResponse, errorResponse, failureResponse), strict
+                           #   argument check, uuid(), tool hints by kind; addTool, the one SDK call
     validation.ts          # Shared input validation utilities
   db/
     changes.ts             # Sync change-log helpers: appendChange (in-tx),
@@ -210,7 +214,7 @@ src/
       spawn-server.ts      # spawnServer/stopServer/runScriptSync: cross-platform tsx child processes
       in-memory-tools.ts   # listToolsInMemory / connectInMemory: real createMcpServer() tools/list
                            #   (and instructions) over an SDK in-memory transport (no server
-                           #   process, no Postgres)
+                           #   process, no Postgres); withInMemoryClient / callToolOn call tools
       embedding-stub.ts    # EmbeddingStub: local embedding server whose answer is set per text
       break-mcp-server.mjs # Preload that makes building the per-request server throw (log test)
       lose-connection-in-transaction.ts  # Child process of startup.test.ts
@@ -226,6 +230,8 @@ src/
     tool-aliases.test.ts   # Alias table + registerTool (unit); tools/list with and without
                            #   LEGACY_TOOL_NAMES, alias calls vs new names (servers spawned;
                            #   artifact aliases Postgres-gated); both servers set ENTITY_TOOLS=true
+    tool-replies.test.ts   # Contract of every listed tool: refused arguments, hints, one reply shape;
+                           #   failureResponse, addTool, search_context's reply (no Postgres)
     tool-budget.test.ts    # Ratchet: tools/list size (legacy off/on) and description sum must not
                            #   exceed the constants at the top; lower them when descriptions shrink,
                            #   raise only with a stated reason. Fixed caps: 1,400 per description,

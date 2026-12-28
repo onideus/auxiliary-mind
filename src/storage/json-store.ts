@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile, rename, readdir, unlink, link, access } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { config } from "../config.js";
 import { query } from "../db/client.js";
@@ -9,12 +9,19 @@ export async function ensureDataDir(): Promise<void> {
 }
 
 export async function read<T>(filepath: string): Promise<T | null> {
+  let raw: string;
   try {
-    const raw = await readFile(filepath, "utf-8");
-    return JSON.parse(raw) as T;
+    raw = await readFile(filepath, "utf-8");
   } catch (err: any) {
     if (err.code === "ENOENT") return null;
     throw err;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    // Not the parser's own error: its message quotes the file, and it would
+    // reach the server log.
+    throw new SyntaxError(`${basename(filepath)} is not valid JSON`);
   }
 }
 

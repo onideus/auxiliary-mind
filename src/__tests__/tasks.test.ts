@@ -72,7 +72,10 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
   const res = await mcpPost(jsonrpc("tools/call", { name, arguments: args }));
   expect(res.status).toBe(200);
   const data = (await parseSseResponse(res)) as any;
-  return JSON.parse(data.result.content[0].text);
+  const body = JSON.parse(data.result.content[0].text);
+  // Every error reply sets the MCP error flag, and no other reply does.
+  expect(data.result.isError, `${name}: isError`).toBe(body.error === true ? true : undefined);
+  return body;
 }
 
 async function checkPostgres(): Promise<boolean> {
@@ -572,6 +575,22 @@ describe.skipIf(!pgAvailable)("Task Tools", () => {
         scope: "work",
       });
       expect(workResult.tasks.length).toBe(1);
+    });
+
+    it("found: true for a hit, false for a miss and past the last page, absent from an error", async () => {
+      const hit = await callTool("search_tasks", { query: "xylophone" });
+      expect(hit.found).toBe(true);
+      const miss = await callTool("search_tasks", { query: "nosuchwordanywhere" });
+      expect(miss).toMatchObject({ found: false, tasks: [], total_count: 0 });
+
+      expect((await callTool("list_tasks", {})).found).toBe(true);
+      const pastTheEnd = await callTool("list_tasks", { offset: 100_000 });
+      expect(pastTheEnd).toMatchObject({ found: false, tasks: [] });
+      expect(pastTheEnd.total_count).toBeGreaterThan(0);
+
+      const refused = await callTool("search_tasks", { query: "" });
+      expect(refused.error).toBe(true);
+      expect(refused).not.toHaveProperty("found");
     });
 
     it("returns validation error for empty query", async () => {

@@ -63,7 +63,10 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
   const res = await mcpPost(jsonrpc("tools/call", { name, arguments: args }));
   expect(res.status).toBe(200);
   const data = (await parseSseResponse(res)) as any;
-  return JSON.parse(data.result.content[0].text);
+  const body = JSON.parse(data.result.content[0].text);
+  // Every error reply sets the MCP error flag, and no other reply does.
+  expect(data.result.isError, `${name}: isError`).toBe(body.error === true ? true : undefined);
+  return body;
 }
 
 /** Store a handoff and verify it succeeded. Returns the parsed result. */
@@ -116,6 +119,7 @@ describe("list_handoffs", () => {
     // The handoffs/ directory does not exist yet — the ENOENT path must
     // return an empty page, not throw.
     const result = await callTool("list_handoffs", {});
+    expect(result.found).toBe(false);
     expect(result.handoffs).toEqual([]);
     expect(result.total_count).toBe(0);
     expect(result.limit).toBe(10);
@@ -194,6 +198,7 @@ describe("list_handoffs", () => {
     ]);
 
     const page2 = await callTool("list_handoffs", { limit: 2, offset: 2 });
+    expect(page2.found).toBe(true);
     expect(page2.handoffs.length).toBe(1);
     expect(page2.total_count).toBe(3);
     expect(page2.offset).toBe(2);
@@ -202,6 +207,7 @@ describe("list_handoffs", () => {
 
   it("returns an empty page when offset is beyond total_count", async () => {
     const result = await callTool("list_handoffs", { limit: 10, offset: 50 });
+    expect(result.found).toBe(false);
     expect(result.handoffs).toEqual([]);
     expect(result.total_count).toBe(3);
     expect(result.offset).toBe(50);

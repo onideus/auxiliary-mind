@@ -22,9 +22,9 @@ import { connectInMemory, listToolsInMemory } from "./helpers/in-memory-tools.js
  */
 
 /** JSON.stringify({ tools }).length with LEGACY_TOOL_NAMES=false. */
-const MAX_TOOLS_LIST_CHARS_LEGACY_OFF = 47_000;
+const MAX_TOOLS_LIST_CHARS_LEGACY_OFF = 48_000;
 /** JSON.stringify({ tools }).length with the deprecated aliases registered. */
-const MAX_TOOLS_LIST_CHARS_LEGACY_ON = 57_500;
+const MAX_TOOLS_LIST_CHARS_LEGACY_ON = 58_000;
 /** Sum of description lengths over non-alias tools, legacy off. */
 const MAX_DESCRIPTION_SUM = 18_000;
 /** Longest single non-alias tool description, legacy off (fixed cap). */
@@ -210,6 +210,25 @@ describe("server instructions", () => {
     const { instructions } = await connectInMemory({ legacyToolNames: false, entityTools: "true" });
     expect(instructions?.trim().length ?? 0).toBeGreaterThan(0);
     expect(instructions!.length).toBeLessThanOrEqual(MAX_INSTRUCTIONS_CHARS);
+  });
+
+  it("name a scope parameter only for tools that take one", async () => {
+    const { tools, instructions } = await connectInMemory({ legacyToolNames: false, entityTools: "false" });
+    const takesScope = (t: Tool) => "scope" in (t.inputSchema.properties ?? {});
+    const listing = tools.filter((t) => /^(list|search)_(tasks|notes|artifacts)$/.test(t.name));
+    expect(listing).toHaveLength(6);
+    for (const tool of listing) expect(takesScope(tool), tool.name).toBe(true);
+    expect(instructions).toContain("On the list and keyword search tools for these three, omitting scope covers all");
+    // The primary search refuses it, so the instructions have to say so.
+    expect(takesScope(tools.find((t) => t.name === "search_context")!)).toBe(false);
+    expect(instructions).toContain("search_context takes no scope");
+  });
+
+  it("tell an empty result, a failed lookup and a missing record apart", async () => {
+    const { instructions } = await connectInMemory({ legacyToolNames: false, entityTools: "false" });
+    expect(instructions).toContain("found: false when they hold no item");
+    expect(instructions).toContain("If a list or search answers with an error, it did not look");
+    expect(instructions).toContain("NOT_FOUND means it looked and there is no such record");
   });
 
   it("name only tools that are always registered, never a deprecated alias", async () => {

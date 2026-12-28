@@ -183,7 +183,7 @@ describe("tool alias table", () => {
     const handler = vi.fn(async (args: { value: string }) => ({
       content: [{ type: "text" as const, text: JSON.stringify({ echoed: args.value }) }],
     }));
-    registerTool(server, "create_handoff", "New description", { value: z.string() }, handler);
+    registerTool(server, "create_handoff", "New description", "add", { value: z.string() }, handler);
 
     const tools = (server as any)._registeredTools as Record<string, any>;
     expect(Object.keys(tools).sort()).toEqual(["create_handoff", "store_handoff"]);

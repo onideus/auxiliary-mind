@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool, strReplaceNoteAdapter } from "./tool-aliases.js";
+import { errorResponse, failureResponse, jsonResponse, uuid } from "./respond.js";
 import { pool, query } from "../db/client.js";
 import { withTransaction } from "../db/changes.js";
 import {
@@ -98,16 +99,6 @@ function snapshotTime(value: unknown): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : value;
 }
 
-function jsonResponse(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data) }],
-  };
-}
-
-function errorResponse(message: string, code: string) {
-  return jsonResponse({ error: true, message, code });
-}
-
 const VALID_UNTIL_ERROR =
   "valid_until must be an ISO-8601 date-time with an explicit offset, e.g. 2026-12-31T00:00:00Z";
 
@@ -129,16 +120,12 @@ function conflictResponse(
         : conflictMessage(conflict, id);
     return errorResponse(message, "NOT_FOUND");
   }
-  const body: Record<string, unknown> = {
-    error: true,
-    code: conflictCode(conflict),
-    message: conflictMessage(conflict, id),
+  return errorResponse(conflictMessage(conflict, id), conflictCode(conflict), {
     current: formatNote(conflict.current),
-  };
-  if (conflict.kind === "invalid_successor" && conflict.successor) {
-    body.successor = formatNote(conflict.successor);
-  }
-  return jsonResponse(body);
+    ...(conflict.kind === "invalid_successor" && conflict.successor
+      ? { successor: formatNote(conflict.successor) }
+      : {}),
+  });
 }
 
 // ── Zod Schemas ──────────────────────────────────────────────────
@@ -288,10 +275,7 @@ async function editNoteContent(
   }
   if (outcome.kind === "rejected") {
     const { message, code, match_count, edit_index } = outcome.result;
-    return jsonResponse({
-      error: true,
-      message,
-      code,
+    return errorResponse(message, code, {
       ...(edit_index !== undefined ? { edit_index } : {}),
       match_count,
     });
@@ -327,6 +311,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "create_note",
     CREATE_NOTE_DESC,
+    "add",
     {
       title: z.string().describe("Short descriptive title."),
       content: z.string().describe("The knowledge itself; can be long."),
@@ -336,7 +321,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
       domain: z.string().optional().describe("Category, e.g. 'architecture', 'security', 'health'."),
       tags: z.array(z.string()).optional().describe("Free-form tags."),
       source_url: z.string().optional().describe("URL of the source material."),
-      related_task_ids: z.array(z.string()).optional().describe("UUIDs of related tasks."),
+      related_task_ids: z.array(uuid()).optional().describe("UUIDs of related tasks."),
       provenance: provenanceEnum.optional().describe(
         "Where the content came from (see the tool description). Use 'inferred' unless the user confirmed it."
       ),
@@ -398,7 +383,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
             : {}),
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -408,8 +393,9 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "get_note",
     GET_NOTE_DESC,
+    "read",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
     },
     async (args) => {
       try {
@@ -441,7 +427,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           supersedes: predecessors.rows.map((r) => r.id),
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -451,9 +437,10 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "list_notes",
     LIST_NOTES_DESC,
+    "read",
     {
-      limit: z.number().min(1).max(100).optional().describe("Max results (default 20)."),
-      offset: z.number().min(0).optional().describe("Rows to skip (default 0)."),
+      limit: z.number().int().min(1).max(100).optional().describe("Max results (default 20)."),
+      offset: z.number().int().min(0).optional().describe("Rows to skip (default 0)."),
       scope: scopeEnum.nullable().optional().describe("Scope filter; omit or null = all."),
       domain: z.string().optional().describe("Domain filter (exact match)."),
       tags: z.array(z.string()).optional().describe("Match notes with ANY of these tags."),
@@ -490,8 +477,8 @@ export function registerNoteTools(mcpServer: McpServer): void {
         }
 
         const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-        const limit = Math.min(Math.max(args.limit ?? 20, 1), 100);
-        const offset = Math.max(args.offset ?? 0, 0);
+        const limit = args.limit ?? 20;
+        const offset = args.offset ?? 0;
         const orderBy = args.order_by ?? "created_at";
         const orderDir = (args.order_dir ?? "desc").toUpperCase();
         const orderClause = `ORDER BY ${orderBy} ${orderDir} NULLS LAST`;
@@ -508,13 +495,14 @@ export function registerNoteTools(mcpServer: McpServer): void {
         );
 
         return jsonResponse({
+          found: dataResult.rows.length > 0,
           notes: dataResult.rows.map(formatNoteListItem),
           total_count: totalCount,
           limit,
           offset,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -524,11 +512,12 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "search_notes",
     SEARCH_NOTES_DESC,
+    "read",
     {
       query: z.string().describe("Search words; every word must match (stemmed)."),
       scope: scopeEnum.nullable().optional().describe("Scope filter; omit or null = all."),
       domain: z.string().optional().describe("Domain filter (exact match)."),
-      limit: z.number().min(1).max(50).optional().describe("Max results (default 10)."),
+      limit: z.number().int().min(1).max(50).optional().describe("Max results (default 10)."),
       include_superseded: z
         .boolean()
         .optional()
@@ -576,7 +565,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           params.push(args.domain);
         }
 
-        const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
+        const limit = args.limit ?? 10;
         // Over-fetch so merges and drops during redirection do not leave the
         // page short; the redirected list is sliced back to `limit` below.
         const fetchLimit = Math.min(limit * 2, 100);
@@ -702,6 +691,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
         if (lifecycleStep) nextStep += ` ${lifecycleStep}`;
 
         return jsonResponse({
+          found: notes.length > 0,
           notes,
           total_count: totalCount,
           redirected: redirectedCount,
@@ -709,7 +699,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           next_step: nextStep,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -719,15 +709,16 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "update_note",
     UPDATE_NOTE_DESC,
+    "change",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
       title: z.string().optional().describe("New title."),
       content: z.string().optional().describe("New full content, replacing the old."),
       domain: z.string().nullable().optional().describe("New domain; null clears."),
       tags: z.array(z.string()).optional().describe("New tags; replaces the whole list."),
       scope: scopeEnum.optional().describe("New scope."),
       source_url: z.string().nullable().optional().describe("New source URL; null clears."),
-      related_task_ids: z.array(z.string()).optional().describe("Related task UUIDs; replaces the whole list."),
+      related_task_ids: z.array(uuid()).optional().describe("Related task UUIDs; replaces the whole list."),
       provenance: provenanceEnum.nullable().optional().describe(
         "stated, decided, inferred (your unconfirmed conclusion), fetched or derived; null clears. Use 'inferred' unless the user confirmed it."
       ),
@@ -803,7 +794,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
 
         return jsonResponse({ ...formatNote(row), changed });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -813,11 +804,12 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "edit_note",
     EDIT_NOTE_DESC,
+    "change",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
       edits: z
         .array(
-          z.object({
+          z.strictObject({
             old_str: z
               .string()
               .min(1)
@@ -858,7 +850,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           return { ok: true, content: result.content, replacements: result.replacements };
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     },
     {
@@ -873,8 +865,9 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "append_note",
     APPEND_NOTE_DESC,
+    "add",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
       content: z
         .string()
         .describe("Text to append (non-empty); starts on a new line."),
@@ -892,7 +885,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           content: appendWithNewline(content, args.content),
         }));
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -902,8 +895,9 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "delete_note",
     DELETE_NOTE_DESC,
+    "change",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
     },
     async (args) => {
       try {
@@ -926,7 +920,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           })),
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -936,9 +930,10 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "supersede_note",
     SUPERSEDE_NOTE_DESC,
+    "change",
     {
-      id: z.string().describe("Id of the OLD note being retired; it must not already be superseded."),
-      superseded_by: z.string().describe(
+      id: uuid().describe("Id of the OLD note being retired; it must not already be superseded."),
+      superseded_by: uuid().describe(
         "Id of the successor note, which must already exist and be active (create it first with create_note)."
       ),
       expected_version: z.number().int().min(1).optional().describe(
@@ -969,7 +964,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           successor: { id: successor.id, title: successor.title },
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -979,16 +974,17 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "get_note_history",
     GET_NOTE_HISTORY_DESC,
+    "read",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
       limit: z.number().int().min(1).max(50).optional().describe("Max entries (default 10)."),
       offset: z.number().int().min(0).optional().describe(
         "Entries to skip from the newest (entry 0 is the current version). Default 0."
       ),
     },
     async (args) => {
-      const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
-      const offset = Math.max(args.offset ?? 0, 0);
+      const limit = args.limit ?? 10;
+      const offset = args.offset ?? 0;
 
       try {
         // One REPEATABLE READ transaction so the current row, the history
@@ -1088,7 +1084,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           offset,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -1098,8 +1094,9 @@ export function registerNoteTools(mcpServer: McpServer): void {
     mcpServer,
     "prune_note_history",
     PRUNE_NOTE_HISTORY_DESC,
+    "change",
     {
-      id: z.string().describe("Note id (UUID)."),
+      id: uuid().describe("Note id (UUID)."),
       keep_last: z.number().int().min(0).describe(
         "Number of newest prior versions to keep; 0 deletes all history."
       ),
@@ -1119,7 +1116,7 @@ export function registerNoteTools(mcpServer: McpServer): void {
           remaining: outcome.remaining,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );

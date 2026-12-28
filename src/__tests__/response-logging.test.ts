@@ -207,6 +207,20 @@ describe("Structured response logging", () => {
     expect((entry.size_bytes as number) > 0).toBe(true);
   });
 
+  it("logs a tool error as status error, and leaves the level at info", async () => {
+    const before = offServer.stdout.length;
+    const res = await mcpPost(`http://localhost:${offPort}`, {
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { name: "create_handoff", arguments: {} },
+      id: 103,
+    });
+    expect(res.status).toBe(200);
+    const entries = await waitForLogEntries(offServer.stdout, before, (e) => e.request_id === 103);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ tool: "create_handoff", status: "error", level: "info", http_status: 200 });
+  });
+
   it("does not include response body at default log level (no LOG_RESPONSE_BODIES)", async () => {
     const before = offServer.stdout.length;
     await mcpPost(`http://localhost:${offPort}`, {

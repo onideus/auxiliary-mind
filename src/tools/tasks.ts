@@ -1,10 +1,11 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerTool } from "./tool-aliases.js";
+import { errorResponse, failureResponse, jsonResponse, uuid } from "./respond.js";
 import { query } from "../db/client.js";
 import { withTransaction, appendChange } from "../db/changes.js";
 import { enqueueEmbeddingInTx, processQueued } from "../embeddings/queue.js";
-import { validateStringLength, PayloadTooLargeError, LIMITS } from "./validation.js";
+import { validateStringLength, LIMITS } from "./validation.js";
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -40,27 +41,6 @@ function formatTask(row: TaskRow) {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
-}
-
-function jsonResponse(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data) }],
-  };
-}
-
-function errorResponse(message: string, code: string) {
-  return jsonResponse({ error: true, message, code });
-}
-
-function payloadTooLargeResponse(err: PayloadTooLargeError) {
-  return jsonResponse({
-    error: true,
-    code: "PAYLOAD_TOO_LARGE",
-    message: err.message,
-    field: err.field,
-    actual: err.actual,
-    max: err.max,
-  });
 }
 
 function validateTaskFields(args: {
@@ -124,6 +104,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
     mcpServer,
     "create_task",
     CREATE_TASK_DESC,
+    "add",
     {
       title: z.string().describe("Task title."),
       context: z.string().optional().describe("Details, background or notes."),
@@ -143,12 +124,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
 
       try {
         validateTaskFields(args);
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) return payloadTooLargeResponse(err);
-        throw err;
-      }
 
-      try {
         const newTask = await withTransaction(async (client) => {
           const result = await client.query<TaskRow>(
             `INSERT INTO tasks (title, context, scope, priority, tags, blocked_reason, scheduled_date, due_date)
@@ -173,7 +149,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
         void processQueued("task", newTask.id);
         return jsonResponse(formatTask(newTask));
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -183,8 +159,9 @@ export function registerTaskTools(mcpServer: McpServer): void {
     mcpServer,
     "get_task",
     GET_TASK_DESC,
+    "read",
     {
-      id: z.string().describe("Task id (UUID)."),
+      id: uuid().describe("Task id (UUID)."),
     },
     async (args) => {
       try {
@@ -197,7 +174,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
         }
         return jsonResponse(formatTask(result.rows[0]));
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -207,6 +184,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
     mcpServer,
     "list_tasks",
     LIST_TASKS_DESC,
+    "read",
     {
       status: statusEnum.nullable().optional().describe("Status filter; default 'open', null = all statuses."),
       scope: scopeEnum.nullable().optional().describe("Scope filter; omit or null = all scopes."),
@@ -217,8 +195,8 @@ export function registerTaskTools(mcpServer: McpServer): void {
       due_after: z.string().optional().describe("ISO date: due after it."),
       scheduled_before: z.string().optional().describe("ISO date: scheduled before it."),
       scheduled_after: z.string().optional().describe("ISO date: scheduled after it."),
-      limit: z.number().optional().describe("Max results, 1-200 (default 50)."),
-      offset: z.number().optional().describe("Rows to skip (default 0)."),
+      limit: z.number().int().min(1).max(200).optional().describe("Max results (default 50)."),
+      offset: z.number().int().min(0).optional().describe("Rows to skip (default 0)."),
       order_by: orderByEnum.optional().describe("Sort field (default 'created_at')."),
       order_dir: orderDirEnum.optional().describe("Sort direction (default 'desc'); with order_by 'priority', 'asc' puts critical first."),
     },
@@ -277,8 +255,8 @@ export function registerTaskTools(mcpServer: McpServer): void {
         }
 
         const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-        const limit = Math.min(Math.max(args.limit ?? 50, 1), 200);
-        const offset = Math.max(args.offset ?? 0, 0);
+        const limit = args.limit ?? 50;
+        const offset = args.offset ?? 0;
         const orderBy = args.order_by ?? "created_at";
         const orderDir = args.order_dir ?? "desc";
 
@@ -310,13 +288,14 @@ export function registerTaskTools(mcpServer: McpServer): void {
         );
 
         return jsonResponse({
+          found: dataResult.rows.length > 0,
           tasks: dataResult.rows.map(formatTask),
           total_count: totalCount,
           limit,
           offset,
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -326,8 +305,9 @@ export function registerTaskTools(mcpServer: McpServer): void {
     mcpServer,
     "update_task",
     UPDATE_TASK_DESC,
+    "change",
     {
-      id: z.string().describe("Task id (UUID)."),
+      id: uuid().describe("Task id (UUID)."),
       action: z.enum(["complete", "cancel", "defer", "reopen"]).nullable().optional()
         .describe("Lifecycle action; omit or null for none."),
       title: z.string().optional().describe("New title."),
@@ -345,12 +325,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
     async (args) => {
       try {
         validateTaskFields(args);
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) return payloadTooLargeResponse(err);
-        throw err;
-      }
 
-      try {
         // Read-then-conditional-write: check existence, capture current status,
         // and use it as the UPDATE precondition so concurrent status transitions
         // return STATUS_CONFLICT instead of blindly overwriting.
@@ -468,18 +443,17 @@ export function registerTaskTools(mcpServer: McpServer): void {
           if (current.rows.length === 0) {
             return errorResponse(`Task not found: ${args.id}`, "NOT_FOUND");
           }
-          return jsonResponse({
-            error: true,
-            code: "STATUS_CONFLICT",
-            message: `Task status is no longer ${expectedStatus}; current status is ${current.rows[0].status}`,
-            current: formatTask(current.rows[0]),
-          });
+          return errorResponse(
+            `Task status is no longer ${expectedStatus}; current status is ${current.rows[0].status}`,
+            "STATUS_CONFLICT",
+            { current: formatTask(current.rows[0]) }
+          );
         }
 
         void processQueued("task", row.id);
         return jsonResponse(formatTask(row));
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );
@@ -489,11 +463,12 @@ export function registerTaskTools(mcpServer: McpServer): void {
     mcpServer,
     "search_tasks",
     SEARCH_TASKS_DESC,
+    "read",
     {
       query: z.string().describe("Search words; every word must match (stemmed)."),
       status: statusEnum.nullable().optional().describe("Status filter; omit or null = all."),
       scope: scopeEnum.nullable().optional().describe("Scope filter; omit or null = all."),
-      limit: z.number().optional().describe("Max results, 1-100 (default 20)."),
+      limit: z.number().int().min(1).max(100).optional().describe("Max results (default 20)."),
     },
     async (args) => {
       if (!args.query?.trim()) {
@@ -517,7 +492,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
           params.push(args.scope);
         }
 
-        const limit = Math.min(Math.max(args.limit ?? 20, 1), 100);
+        const limit = args.limit ?? 20;
         const where = conditions.join(" AND ");
 
         // Count total matches
@@ -540,6 +515,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
         );
 
         return jsonResponse({
+          found: dataResult.rows.length > 0,
           tasks: dataResult.rows.map(formatTask),
           total_count: totalCount,
           next_step: totalCount > 0
@@ -547,7 +523,7 @@ export function registerTaskTools(mcpServer: McpServer): void {
             : "No matching tasks found. Safe to create a new task if needed.",
         });
       } catch (err) {
-        return errorResponse((err as Error).message, "DB_ERROR");
+        return failureResponse(err);
       }
     }
   );

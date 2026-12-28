@@ -188,7 +188,7 @@ const indexNow = async () => {
   expect(await queuedIds()).toEqual([]);
 };
 
-function handoffBody(text: string) {
+function handoffArgs(text: string) {
   return {
     operational_state: { focus: "high" },
     active_context: {
@@ -197,9 +197,12 @@ function handoffBody(text: string) {
       research_notes: `${text} ${"Background reading on queue depth and retry budgets. ".repeat(8)}`,
     },
     tone_notes: "Be terse.",
-    stored_at: "2026-01-01T10:00:00.000Z",
-    schema_version: "1.3",
   };
+}
+
+/** The same handoff as a stored file: the server adds these two fields, and refuses them as arguments. */
+function handoffBody(text: string) {
+  return { ...handoffArgs(text), stored_at: "2026-01-01T10:00:00.000Z", schema_version: "1.3" };
 }
 
 async function writeHandoffFile(name: string, content: unknown): Promise<string> {
@@ -377,7 +380,7 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
 
     it("every kind of item is indexed right after the save", async () => {
       const ids = await createThroughTools();
-      const handoff = await saved("create_handoff", handoffBody("The first handoff."));
+      const handoff = await saved("create_handoff", handoffArgs("The first handoff."));
       const patched = await saved("update_handoff", { tone_notes: "Patched tone." });
 
       await waitFor("an empty queue", async () => (await queuedIds()).length === 0);
@@ -400,7 +403,7 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
         async () => {
           const ids = await createThroughTools();
           await saved("update_task", { id: ids.task, title: "Task second wording" });
-          const handoff = await saved("create_handoff", handoffBody("Saved on an old schema."));
+          const handoff = await saved("create_handoff", handoffArgs("Saved on an old schema."));
           const pushed = await pushItem("note", "Pushed on an old schema");
           const expected = [...Object.values(ids), handoff.filename, pushed].sort();
           expect((await queuedIds()).sort()).toEqual(expected);
@@ -658,7 +661,7 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
         "ALTER TABLE pending_embeddings RENAME TO pending_embeddings_away",
         "ALTER TABLE pending_embeddings_away RENAME TO pending_embeddings",
         async () => {
-          const result = await saved("create_handoff", handoffBody("Saved during an outage."));
+          const result = await saved("create_handoff", handoffArgs("Saved during an outage."));
           expect(result.success).toBe(true);
           filename = result.filename;
         }
@@ -733,12 +736,12 @@ describe.skipIf(!pgAvailable)("search index queue", { timeout: 30_000 }, () => {
 
     it("one that retention removes while it is being embedded stays out of the index", async () => {
       stub.answerFor("Pruned prose.", "hold");
-      const pruned = await saved("create_handoff", handoffBody("Pruned prose."));
+      const pruned = await saved("create_handoff", handoffArgs("Pruned prose."));
       await waitFor("the request", () => stub.countReceived("Pruned prose.") === 1);
 
       mutableConfig.retentionCount = 1;
       try {
-        await saved("create_handoff", handoffBody("Kept prose."));
+        await saved("create_handoff", handoffArgs("Kept prose."));
       } finally {
         mutableConfig.retentionCount = 0;
       }

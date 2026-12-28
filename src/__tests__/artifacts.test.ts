@@ -70,7 +70,10 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
   const res = await mcpPost(jsonrpc("tools/call", { name, arguments: args }));
   expect(res.status).toBe(200);
   const data = (await parseSseResponse(res)) as any;
-  return JSON.parse(data.result.content[0].text);
+  const body = JSON.parse(data.result.content[0].text);
+  // Every error reply sets the MCP error flag, and no other reply does.
+  expect(data.result.isError, `${name}: isError`).toBe(body.error === true ? true : undefined);
+  return body;
 }
 
 // Direct DB access for states the tools cannot produce (legacy rows, etc.).
@@ -276,6 +279,17 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
     });
   });
 
+  it("a NUL character inside metadata is VALIDATION_ERROR", async () => {
+    const result = await callTool("create_artifact", {
+      title: "NUL in metadata",
+      artifact_type: "research",
+      scope: "work",
+      content: "x",
+      metadata: { note: "before\u0000after" },
+    });
+    expect(result.code).toBe("VALIDATION_ERROR");
+  });
+
   describe("get_artifact", () => {
     it("retrieves full artifact by UUID", async () => {
       const created = await callTool("create_artifact", {
@@ -471,6 +485,22 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
         artifact_type: "cc-prompt",
       });
       expect(match.artifacts.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it("found: true for a hit, false for a miss and past the last page, absent from an error", async () => {
+      const hit = await callTool("search_artifacts", { query: "qqrstt" });
+      expect(hit.found).toBe(true);
+      const miss = await callTool("search_artifacts", { query: "nosuchwordanywhere" });
+      expect(miss).toMatchObject({ found: false, artifacts: [], total_count: 0 });
+
+      expect((await callTool("list_artifacts", {})).found).toBe(true);
+      const pastTheEnd = await callTool("list_artifacts", { offset: 100_000 });
+      expect(pastTheEnd).toMatchObject({ found: false, artifacts: [] });
+      expect(pastTheEnd.total_count).toBeGreaterThan(0);
+
+      const refused = await callTool("search_artifacts", { query: "" });
+      expect(refused.error).toBe(true);
+      expect(refused).not.toHaveProperty("found");
     });
 
     it("returns validation error for empty query", async () => {
@@ -1672,7 +1702,7 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
       expect(promoted.metadata.content_hash).toBe(sha256("draft v2"));
     });
 
-    it("offers no way to set content_hash: no parameter, and a stray key is ignored", async () => {
+    it("offers no way to set content_hash: no parameter, and a stray key is refused", async () => {
       const res = await mcpPost(jsonrpc("tools/list"));
       const data = (await parseSseResponse(res)) as any;
       const tool = data.result.tools.find((t: any) => t.name === "edit_artifact");
@@ -1686,9 +1716,11 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
         edits: [{ old_str: "caller", new_str: "server" }],
         content_hash: FAKE_HASH,
       });
-      expect(result.content_hash).toBe(sha256("server hash"));
+      expect(result.code).toBe("VALIDATION_ERROR");
+      expect(result.parameters).toEqual(["content_hash"]);
       const after = await callTool("get_artifact", { id: created.id });
-      expect(after.metadata.content_hash).toBe(sha256("server hash"));
+      expect(after.content).toBe("caller hash");
+      expect(after.metadata.content_hash).toBe(sha256("caller hash"));
     });
 
     it("bumps updated_at on a successful patch", async () => {
@@ -1985,6 +2017,7 @@ describe.skipIf(!pgAvailable)("Artifact Tools", () => {
       });
       expect(result.error).toBe(true);
       expect(result.code).toBe("VALIDATION_ERROR");
+      expect(result.parameters).toEqual(["dependencies.0"]);
     });
   });
 });
