@@ -22,8 +22,8 @@
     "reindex": "tsx scripts/reindex.ts"
   },
   "dependencies": {
-    "@hono/mcp": "^0.4.0",
-    "@hono/node-server": "^2.1.13",
+    "@hono/mcp": "^0.4.2",
+    "@hono/node-server": "^2.2.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "dotenv": "^18.0.10",
     "hono": "^4.13.14",
@@ -36,7 +36,7 @@
     "proxy-addr": "2.0.8"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "^1.22.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.16",
